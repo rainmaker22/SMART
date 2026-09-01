@@ -68,36 +68,46 @@ Cut-in、Cut-out、Car-following、连锁制动等 Interaction 可以通过时�
 当前清单包含 1,454 个唯一 clip、约 83.85 小时轨迹。典型 clip 时长约
 228.5 秒。
 
-### 3.2 MPM 与 STD 的职责
+### 3.2 STD-only 数据源
 
-`MPM_TRK.csv` 提供已经处理过的运动学字段：
-
-- `track_id`
-- `class_pred`
-- `frame`
-- `velocity_magnitude`
-- `longitudinal_velocity_m_per_s`
-- `longitudinal_acceleration_m_per_s2`
-- `laneid`
-- `offset`
-
-代码直接使用这些速度和加速度字段，不再次滤波、不通过速度差分重算加速度。
-
-`STD_TRK.csv` 提供与 OpenDRIVE 对齐的地图坐标：
+正式提取器读取 `STD_TRK.csv`：
 
 - `id`
 - `frame`
 - `x`
 - `y`
 - `heading`
+- `lonVelocity`
+- `latVelocity`
+- `lonAcceleration`
+- `latAcceleration`
+- `laneId`
 
-抽样核验中，STD 坐标到 OpenDRIVE 车道中心线的中位距离为 0.691 m、
-P95 为 1.003 m；MPM 米制坐标的中位距离为 27.134 m、P95 为 139.068 m。
-因此禁止使用 `MPM_TRK.xPosition_meter/yPosition_meter` 匹配当前
-OpenDRIVE。
+同时读取同目录的小型 `STD_TRK_META.csv` 中的：
 
-MPM 与 STD 只在单个 clip 的内存中按 `(actor_id, frame)` 关联，不保存关联后的
-逐帧表。
+- `id`
+- `class`
+
+`STD_TRK_META.class == 0` 用于选择车辆；META 不参与逐帧计算。
+
+其中：
+
+```text
+speed = hypot(lonVelocity, latVelocity)
+v_lon = lonVelocity
+a_lon = lonAcceleration
+```
+
+速度分量和加速度字段已经处理过。代码不再次滤波、不通过速度差分重算加速度。
+`offset` 不从 MPM 读取，而是由 STD 的 `x/y/heading` 匹配 OpenDRIVE 后计算。
+
+在 100,000 个 actor-frame 对齐样本中，STD 的四个速度/加速度字段与 MPM 对应
+字段的中位绝对差均为 0，最大绝对差约 0.005，属于 CSV 表示精度差。抽样 clip
+的 STD 文件为 44.16 MB，MPM 为 170.88 MB，因此同时读取两者没有额外信息收益，
+反而增加约四倍输入体积和一次内存关联。
+
+STD 坐标到 OpenDRIVE 车道中心线的抽样中位距离为 0.691 m、P95 为 1.003 m，
+可直接用于 OpenDRIVE lane snap。
 
 ### 3.3 数据规模分工
 
@@ -114,15 +124,14 @@ MPM 与 STD 只在单个 clip 的内存中按 `(actor_id, frame)` 关联，不�
 ```text
 最新 Site7 manifest
         |
-        +--> 全 Site7 MPM + 低频 STD/OpenDRIVE 流式统计
+        +--> 全 Site7 STD + 低频 OpenDRIVE 流式统计
         |         |
         |         +--> 冻结 site7-activity-v0.1 阈值
         |
         +--> 2h Demo clip 选择
                   |
-                  +--> MPM：直接运动学
-                  +--> STD：x/y/heading
-                  +--> OpenDRIVE：lane snap + topology
+                  +--> STD：直接运动学 + x/y/heading
+                  +--> OpenDRIVE：offset + lane snap + topology
                                   |
                                   +--> Event anchors
                                   +--> Activity intervals
@@ -135,18 +144,18 @@ MPM 与 STD 只在单个 clip 的内存中按 `(actor_id, frame)` 关联，不�
 
 ## 5. 轨迹预处理
 
-1. 只处理 `class_pred == 0` 的车辆；
+1. 只处理 `STD_TRK_META.class == 0` 的车辆；
 2. 按车辆和帧排序；
 3. 帧号不连续时切分为独立观测段；
 4. 非有限速度、加速度或坐标对应的维度标记为 `unknown`；
-5. 不对 MPM 速度和加速度做任何再次滤波；
+5. 不对 STD 速度和加速度做任何再次滤波；
 6. 滞回、持续时间和短间隙连接属于 Activity 语义规则，不属于信号滤波。
 
 ## 6. 全局阈值标定
 
 ### 6.1 统计方式
 
-全量标定程序按 clip 流式读取 MPM 必要列。为降低同一长轨迹的时间相关性，
+全量标定程序按 clip 流式读取 STD 必要列。为降低同一长轨迹的时间相关性，
 统计阶段每 30 帧取一个原始观测值；这只是去相关抽样，不修改字段值。
 
 程序维护固定大小的速度和纵向加速度直方图，并分别累计：
@@ -161,14 +170,14 @@ MPM 与 STD 只在单个 clip 的内存中按 `(actor_id, frame)` 关联，不�
 
 ### 6.2 稳定运动校准样本
 
-加速度噪声带从直接 MPM 字段中选择以下样本：
+加速度噪声带从直接 STD 字段中选择以下样本：
 
 ```text
-velocity_magnitude > 0.5 m/s
-并且前后 0.5 秒之间的净速度变化绝对值 <= 0.3 m/s
+speed = hypot(lonVelocity, latVelocity) > 0.5 m/s
+并且前后 0.5 秒之间的 lonVelocity 净变化绝对值 <= 0.3 m/s
 ```
 
-这里的速度变化只用于选取统计样本，不用于计算或替换 MPM 加速度。
+这里的速度变化只用于选取统计样本，不用于计算或替换 STD `lonAcceleration`。
 
 冻结阈值为：
 
@@ -198,7 +207,7 @@ v_stop_off = 0.5 m/s
 坐标并匹配 OpenDRIVE，只保留以下稳定样本：
 
 ```text
-MPM laneid 有效且在前后 90 帧内没有车道变化
+STD laneId 有效且在前后 90 帧内没有车道变化
 OpenDRIVE 匹配到 driving lane
 地图匹配距离不超过车道半宽加 0.5 m
 ```
@@ -214,14 +223,14 @@ OpenDRIVE 匹配到 driving lane
 进入条件：
 
 ```text
-velocity_magnitude <= v_stop_on
+speed <= v_stop_on
 连续至少 30 帧（1.0 秒）
 ```
 
 退出条件：
 
 ```text
-velocity_magnitude >= v_stop_off
+speed >= v_stop_off
 连续至少 15 帧（0.5 秒）
 ```
 
@@ -235,7 +244,7 @@ Event：
 进入条件：
 
 ```text
-velocity_magnitude > v_stop_off
+speed > v_stop_off
 a_lon >= a_acc_on
 连续至少 15 帧（0.5 秒）
 ```
@@ -247,13 +256,13 @@ a_lon <= a_acc_off
 连续至少 9 帧（0.3 秒）
 ```
 
-区间还必须满足 `v_end - v_start >= 0.3 m/s`。不满足时不接受为加速，相关短
+区间还必须满足 `v_lon_end - v_lon_start >= 0.3 m/s`。不满足时不接受为加速，相关短
 区间回到纵向状态机重新归并。
 
 Event：
 
 - `acceleration_onset`
-- `acceleration_peak`，直接取区间内 MPM `a_lon` 最大值所在帧
+- `acceleration_peak`，直接取区间内 STD `a_lon` 最大值所在帧
 - `acceleration_end`
 
 ### 7.3 Decelerating
@@ -261,7 +270,7 @@ Event：
 进入条件：
 
 ```text
-velocity_magnitude > v_stop_on
+speed > v_stop_on
 a_lon <= a_dec_on
 连续至少 15 帧（0.5 秒）
 ```
@@ -273,12 +282,12 @@ a_lon >= a_dec_off
 连续至少 9 帧（0.3 秒）
 ```
 
-区间还必须满足 `v_start - v_end >= 0.3 m/s`。
+区间还必须满足 `v_lon_start - v_lon_end >= 0.3 m/s`。
 
 Event：
 
 - `deceleration_onset`
-- `deceleration_peak`，直接取区间内 MPM `a_lon` 最小值所在帧
+- `deceleration_peak`，直接取区间内 STD `a_lon` 最小值所在帧
 - `deceleration_end`
 
 ### 7.4 Speed Keeping
@@ -289,7 +298,7 @@ Event：
 stationary > accelerating/decelerating > speed_keeping > unknown
 ```
 
-剩余满足 `velocity_magnitude > v_stop_off` 且连续至少 30 帧的有效运动区间定义
+剩余满足 `speed > v_stop_off` 且连续至少 30 帧的有效运动区间定义
 为 `speed_keeping`。
 
 Event：
@@ -311,7 +320,8 @@ Event：
 - 车道存储方向是否需要反转；
 - 地图匹配质量。
 
-`MPM.laneid/offset` 仅作为二级一致性证据，不替代 OpenDRIVE 拓扑。
+`STD.laneId` 只用于候选预筛和一致性审计；正式 lane ID、offset、左右方向与
+拓扑有效性均来自 OpenDRIVE。
 
 地图匹配有效条件是匹配到 `driving` lane，且中心线距离不超过当前位置车道半宽
 加 0.5 m 容差。无法确定车道宽度时，使用 2.5 m 保守上限并记录
@@ -392,8 +402,8 @@ SQLite 是唯一正式输出，默认位置：
 ```text
 clip_key INTEGER PRIMARY KEY
 clip_id TEXT UNIQUE
-mpm_path TEXT
 std_path TEXT
+std_meta_path TEXT
 fps REAL
 frame_count INTEGER
 duration_s REAL
@@ -490,7 +500,7 @@ Activity 区间，而不扫描逐帧数据。
 ## 10. 空间与原子性约束
 
 1. 不生成 `state_frames.parquet`；
-2. 不生成关联后的 MPM/STD CSV；
+2. 不生成带 OpenDRIVE lane snap 的逐帧 CSV；
 3. 不保存全量校准样本；
 4. 不默认生成人工验证 PNG；
 5. 不为每个 Activity 类型创建独立数据库；
@@ -498,7 +508,7 @@ Activity 区间，而不扫描逐帧数据。
 7. 2 小时 Demo 的最终 SQLite 目标大小小于 100 MB；超过时必须先审计字段重复、
    索引和区间切分，再决定是否放宽限制。
 
-原始证据通过 `(clip_id, actor_id, frame)` 回查 MPM/STD，而不是复制进入数据库。
+原始证据通过 `(clip_id, actor_id, frame)` 回查 STD，而不是复制进入数据库。
 
 ## 11. 代码边界
 
@@ -517,7 +527,8 @@ Activity 区间，而不扫描逐帧数据。
 ## 12. 错误处理与质量审计
 
 - 单个 clip 文件缺失或解析失败：记录到 `clip_runs`，继续其他 clip；
-- MPM/STD actor-frame 关联覆盖率过低：该 clip 空间提取失败，但纵向提取可继续；
+- STD 运动学字段缺失：该 clip 纵向提取失败，但空间提取可继续；
+- STD META 缺失或无法确定车辆类别：该 clip 中止，不把未知类别默认为车辆；
 - OpenDRIVE 解析或哈希变化：整个空间提取中止，禁止混用地图版本；
 - 阈值标定样本不足：中止冻结规则版本；
 - 同一 actor、family 出现 Activity 区间重叠：数据库完整性验证失败；

@@ -133,3 +133,4 @@ data/scalable
 data/pos_data
 res_metrics*
 gathered*
+.worktrees/

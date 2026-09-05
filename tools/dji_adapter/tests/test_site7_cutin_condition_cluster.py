@@ -41,9 +41,16 @@ def test_hdbscan_noise_rows_are_preserved() -> None:
         parameter_grid=[{"min_cluster_size": 2, "min_samples": 1}],
     )
 
-    labels = next(iter(assignments.values()))
+    row = metrics.iloc[0]
+    assert row["assignment_key"] == "hdbscan_mcs2_ms1"
+    assert row["probability_key"] == "hdbscan_mcs2_ms1__probability"
+    labels = assignments[row["assignment_key"]]
+    probabilities = assignments[row["probability_key"]]
     assert len(labels) == len(matrix)
+    assert probabilities.shape == (len(matrix),)
+    assert np.all((probabilities >= 0.0) & (probabilities <= 1.0))
     assert labels[-1] == -1
+    assert probabilities[-1] == 0.0
     assert metrics.iloc[0]["n_events"] == len(matrix)
     assert metrics.iloc[0]["n_noise"] == 1
 
@@ -139,6 +146,7 @@ def test_single_cluster_has_no_silhouette(
             self.cluster_persistence_ = np.array([0.75], dtype=float)
 
         def fit_predict(self, matrix: np.ndarray) -> np.ndarray:
+            self.probabilities_ = np.ones(len(matrix), dtype=float)
             return np.zeros(len(matrix), dtype=np.int64)
 
     monkeypatch.setattr(cluster_module.hdbscan, "HDBSCAN", SingleClusterHDBSCAN)
@@ -194,8 +202,14 @@ def test_default_hdbscan_grid_is_exactly_the_frozen_twelve_points(
     ]
 
     assert list(zip(metrics["min_cluster_size"], metrics["min_samples"])) == expected
-    assert len(assignments) == 12
-    assert all(len(labels) == len(matrix) for labels in assignments.values())
+    expected_label_keys = metrics["assignment_key"].tolist()
+    expected_probability_keys = metrics["probability_key"].tolist()
+    assert set(assignments) == set(expected_label_keys + expected_probability_keys)
+    assert all(len(values) == len(matrix) for values in assignments.values())
+    assert all(
+        np.all((assignments[key] >= 0.0) & (assignments[key] <= 1.0))
+        for key in expected_probability_keys
+    )
 
 
 def test_declared_grid_finds_and_selects_stable_three_cluster_structure(
@@ -270,9 +284,56 @@ def test_bootstrap_overlap_and_ari_are_deterministic() -> None:
 
     assert first == second
     assert first["bootstrap_repeats"] == 5.0
+    assert first["bootstrap_valid_refit_count"] == 5.0
+    assert first["bootstrap_is_valid"] == 1.0
     assert first["bootstrap_pair_count"] == 10.0
     assert first["bootstrap_min_overlap"] >= 2.0
     assert first["bootstrap_mean_ari"] > 0.9
+
+
+def test_all_noise_bootstrap_refits_cannot_select_a_stable_solution() -> None:
+    matrix = np.vstack([np.zeros((50, 2)), np.full((50, 2), 10.0)])
+
+    metrics, _ = scan_hdbscan(
+        matrix,
+        [f"e{i}" for i in range(len(matrix))],
+        parameter_grid=[{"min_cluster_size": 50, "min_samples": 1}],
+    )
+
+    row = metrics.iloc[0]
+    assert row["eligible"]
+    assert row["bootstrap_valid_refit_count"] == 0.0
+    assert row["bootstrap_status"] == "invalid_refit"
+    assert np.isnan(row["bootstrap_mean_ari"])
+    assert not row["stable_eligible"]
+    assert not row["is_selected"]
+    assert row["selection_status"] == "no_stable_discrete_solution"
+
+
+def test_single_cluster_bootstrap_refits_are_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class SingleClusterHDBSCAN:
+        def __init__(self, **kwargs) -> None:
+            self.cluster_persistence_ = np.array([0.8], dtype=float)
+
+        def fit_predict(self, matrix: np.ndarray) -> np.ndarray:
+            self.probabilities_ = np.ones(len(matrix), dtype=float)
+            return np.zeros(len(matrix), dtype=np.int64)
+
+    monkeypatch.setattr(cluster_module.hdbscan, "HDBSCAN", SingleClusterHDBSCAN)
+    matrix = np.arange(200, dtype=float).reshape(100, 2)
+
+    stability = bootstrap_stability(
+        matrix,
+        {"min_cluster_size": 10, "min_samples": 1},
+    )
+
+    assert stability["bootstrap_valid_refit_count"] == 0.0
+    assert stability["bootstrap_is_valid"] == 0.0
+    assert stability["bootstrap_pair_count"] == 0.0
+    assert np.isnan(stability["bootstrap_mean_ari"])
+    assert all(stability[f"bootstrap_refit_{index}_valid"] == 0.0 for index in range(5))
 
 
 def test_baselines_are_reproducible() -> None:
@@ -296,6 +357,24 @@ def test_baselines_are_reproducible() -> None:
     assert not first["can_replace_hdbscan"].any()
 
 
+def test_gmm_outputs_posterior_and_max_membership_probability() -> None:
+    matrix = make_three_cluster_matrix(seed=37, samples_per_cluster=120)
+
+    metrics, assignments = fit_baselines(matrix, candidate_k=[2, 3, 4], seed=31)
+
+    for row in metrics.loc[metrics["algorithm"].eq("gmm")].itertuples(index=False):
+        labels = assignments[row.assignment_key]
+        probabilities = assignments[row.probability_key]
+        posterior = assignments[row.posterior_key]
+        assert labels.shape == (len(matrix),)
+        assert probabilities.shape == (len(matrix),)
+        assert posterior.shape == (len(matrix), row.k)
+        assert np.all((probabilities >= 0.0) & (probabilities <= 1.0))
+        assert np.all((posterior >= 0.0) & (posterior <= 1.0))
+        assert np.allclose(posterior.sum(axis=1), 1.0)
+        assert np.allclose(probabilities, posterior.max(axis=1))
+
+
 def test_baselines_add_distinct_selected_hdbscan_kmeans_validation() -> None:
     matrix = make_three_cluster_matrix(seed=7, samples_per_cluster=120)
 
@@ -311,13 +390,87 @@ def test_baselines_add_distinct_selected_hdbscan_kmeans_validation() -> None:
     assert len(assignments["kmeans_k2"]) == len(matrix)
 
 
-def test_baseline_silhouette_is_nan_when_every_event_is_a_cluster() -> None:
+def test_hdbscan_kmeans_runs_even_when_every_gmm_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class FailingGMM:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        def fit_predict(self, matrix: np.ndarray) -> np.ndarray:
+            raise ValueError("forced GMM failure")
+
+    monkeypatch.setattr(cluster_module, "GaussianMixture", FailingGMM)
+    matrix = np.vstack([np.zeros((10, 2)), np.full((10, 2), 10.0)])
+
+    metrics, assignments = fit_baselines(
+        matrix,
+        candidate_k=[2],
+        seed=29,
+        selected_hdbscan_k=2,
+    )
+
+    assert metrics[["algorithm", "fit_status"]].to_dict(orient="records") == [
+        {"algorithm": "gmm", "fit_status": "error"},
+        {"algorithm": "kmeans", "fit_status": "ok"},
+    ]
+    assert "kmeans_k2" in assignments
+    assert metrics.loc[metrics["algorithm"].eq("kmeans"), "is_selected"].all()
+
+
+def test_degenerate_baselines_are_explicit_and_never_selected() -> None:
+    matrix = np.zeros((4, 2), dtype=float)
+
+    metrics, assignments = fit_baselines(
+        matrix,
+        candidate_k=[2],
+        selected_hdbscan_k=2,
+    )
+
+    assert metrics["algorithm"].tolist() == ["gmm", "kmeans"]
+    assert metrics["fit_status"].tolist() == ["degenerate", "degenerate"]
+    assert metrics["n_clusters"].tolist() == [1, 1]
+    assert not metrics["is_selected"].any()
+    assert metrics["silhouette"].isna().all()
+    assert all(len(values) == len(matrix) for values in assignments.values())
+
+
+def test_non_converged_gmm_is_not_a_bic_candidate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class NonConvergedGMM:
+        converged_ = False
+
+        def __init__(self, n_components: int, **kwargs) -> None:
+            self.n_components = n_components
+
+        def fit_predict(self, matrix: np.ndarray) -> np.ndarray:
+            return np.arange(len(matrix), dtype=np.int64) % self.n_components
+
+        def predict_proba(self, matrix: np.ndarray) -> np.ndarray:
+            return np.full(
+                (len(matrix), self.n_components),
+                1.0 / self.n_components,
+            )
+
+        def bic(self, matrix: np.ndarray) -> float:
+            return -100.0
+
+    monkeypatch.setattr(cluster_module, "GaussianMixture", NonConvergedGMM)
+    matrix = np.arange(20, dtype=float).reshape(10, 2)
+
+    metrics, _ = fit_baselines(matrix, candidate_k=[2])
+
+    assert metrics["algorithm"].tolist() == ["gmm"]
+    assert metrics.loc[0, "fit_status"] == "not_converged"
+    assert not metrics.loc[0, "is_selected"]
+
+
+def test_baselines_reject_candidate_equal_to_event_count() -> None:
     matrix = np.array([[0, 0], [0, 2], [2, 0], [2, 2]], dtype=float)
 
-    metrics, assignments = fit_baselines(matrix, candidate_k=[4], seed=29)
-
-    assert metrics["silhouette"].isna().all()
-    assert all(len(labels) == len(matrix) for labels in assignments.values())
+    with pytest.raises(ValueError, match="candidate_k"):
+        fit_baselines(matrix, candidate_k=[4], seed=29)
 
 
 @pytest.mark.parametrize("candidate_k", [[], [1], [13], [2, 2], [4]])

@@ -16,7 +16,18 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 
-from tools.dji_adapter.site7_cutin_cluster_features import FEATURE_COLUMNS
+from tools.dji_adapter.site7_cutin_cluster_features import (
+    FEATURE_COLUMNS,
+    OBSERVATION_STATUS_COLUMNS,
+    ROLE_OBSERVATION_STATUS_MAP,
+    ROLE_OBSERVATION_STATUS_SEMANTICS,
+    ROLES,
+)
+from tools.dji_adapter.site7_cutin_cluster_preprocess import (
+    ROLE_STATUSES,
+    fit_condition_preprocessor,
+    load_preprocessor,
+)
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -986,6 +997,358 @@ def _integer_series(
     return pd.Series(values.astype(np.int64), index=frame.index)
 
 
+def _verify_observation_status(
+    raw: pd.DataFrame,
+    observation_status: pd.DataFrame,
+) -> tuple[pd.DataFrame, dict[str, dict[str, int]]]:
+    if observation_status.columns.tolist() != list(OBSERVATION_STATUS_COLUMNS):
+        raise ValueError("feature observation status must contain exactly five columns")
+    if (
+        len(observation_status) != len(raw)
+        or observation_status["event_id"].isna().any()
+        or not observation_status["event_id"].is_unique
+        or set(observation_status["event_id"]) != set(raw["event_id"])
+    ):
+        raise ValueError("feature observation status event ID set must match artifacts")
+    aligned = raw.loc[:, ["event_id"]].merge(
+        observation_status,
+        on="event_id",
+        how="left",
+        validate="one_to_one",
+        sort=False,
+    )
+    role_counts: dict[str, dict[str, int]] = {}
+    for role in ROLES:
+        status_column = f"{role}_status"
+        statuses = aligned[status_column].astype("string")
+        invalid = statuses.isna() | ~statuses.isin(ROLE_STATUSES)
+        if invalid.any():
+            raise ValueError(f"invalid {role} role status in observation sidecar")
+        counts = statuses.value_counts()
+        role_counts[role] = {
+            status: int(counts.get(status, 0)) for status in ROLE_STATUSES
+        }
+        present_column = f"{role}_present"
+        present_values = pd.to_numeric(raw[present_column], errors="coerce")
+        expected_present = statuses.eq("observed-present").astype(float)
+        if not present_values.eq(expected_present).all():
+            raise ValueError(f"{status_column} conflicts with {present_column}")
+        for suffix in ("clearance_T1", "closing_speed_T1", "inv_ttc_T1"):
+            column = f"{role}_{suffix}"
+            values = pd.to_numeric(raw[column], errors="coerce").to_numpy(float)
+            finite = pd.Series(np.isfinite(values), index=raw.index)
+            if not finite.eq(statuses.eq("observed-present")).all():
+                raise ValueError(
+                    f"{status_column}=observed-present requires finite {column}; "
+                    "absent or unobservable roles require missing relations"
+                )
+    preprocess_frame = aligned.merge(
+        raw,
+        on="event_id",
+        how="left",
+        validate="one_to_one",
+        sort=False,
+    )
+    return preprocess_frame, role_counts
+
+
+def _compare_preprocessor_values(
+    stored: object,
+    refit: object,
+    path: str,
+) -> None:
+    if isinstance(stored, Mapping) and isinstance(refit, Mapping):
+        if set(stored) != set(refit):
+            raise ValueError(f"preprocessor refit differs at {path} keys")
+        for key in stored:
+            _compare_preprocessor_values(stored[key], refit[key], f"{path}.{key}")
+        return
+    if isinstance(stored, (list, tuple)) and isinstance(refit, (list, tuple)):
+        if len(stored) != len(refit):
+            raise ValueError(f"preprocessor refit differs at {path}")
+        for index, (stored_item, refit_item) in enumerate(zip(stored, refit)):
+            _compare_preprocessor_values(
+                stored_item, refit_item, f"{path}[{index}]"
+            )
+        return
+    if (
+        isinstance(stored, (int, float, np.integer, np.floating))
+        and not isinstance(stored, (bool, np.bool_))
+        and isinstance(refit, (int, float, np.integer, np.floating))
+        and not isinstance(refit, (bool, np.bool_))
+    ):
+        if not math.isclose(
+            float(stored), float(refit), rel_tol=1e-10, abs_tol=1e-12
+        ):
+            raise ValueError(f"preprocessor refit differs at {path}")
+        return
+    if stored != refit:
+        raise ValueError(f"preprocessor refit differs at {path}")
+
+
+def _verify_preprocessor_artifact(
+    path: Path,
+    preprocess_frame: pd.DataFrame,
+    role_counts: Mapping[str, Mapping[str, int]],
+    *,
+    expected_rows: int,
+) -> None:
+    state = load_preprocessor(path)
+    if state.fit_event_count != expected_rows:
+        raise ValueError("preprocessor fit_event_count does not match artifacts")
+    if state.feature_columns != FEATURE_COLUMNS:
+        raise ValueError("preprocessor feature columns do not match the frozen contract")
+    if state.role_status_counts != {
+        role: dict(role_counts[role]) for role in ROLES
+    }:
+        raise ValueError("preprocessor role_status_counts do not match sidecar")
+    refit = fit_condition_preprocessor(preprocess_frame)
+    _compare_preprocessor_values(state.to_dict(), refit.to_dict(), "state")
+
+
+def _positive_role_counts(
+    role_counts: Mapping[str, Mapping[str, int]],
+) -> dict[str, dict[str, int]]:
+    return {
+        role: {
+            status: int(count)
+            for status, count in role_counts[role].items()
+            if int(count) > 0
+        }
+        for role in ROLES
+    }
+
+
+def _strict_nonnegative_count(value: object, name: str) -> int:
+    if type(value) is not int or value < 0:
+        raise ValueError(f"feature audit {name} must be a non-negative integer")
+    return value
+
+
+def _verify_feature_audit(
+    audit: object,
+    raw: pd.DataFrame,
+    role_counts: Mapping[str, Mapping[str, int]],
+    *,
+    expected_rows: int,
+) -> None:
+    if not isinstance(audit, Mapping):
+        raise ValueError("feature audit must be a JSON object")
+    required = {
+        "selected_event_count",
+        "duplicate_event_id_count",
+        "pre_history_status_counts",
+        "pre_history_reason_counts",
+        "pre_history_duplicate_row_count",
+        "pre_history_duplicate_frame_policy",
+        "non_finite_counts",
+        "role_status_counts",
+        "role_observation_status_counts",
+        "role_observation_status_semantics",
+        "feature_count",
+    }
+    missing = sorted(required - set(audit))
+    if missing:
+        raise ValueError(f"feature audit missing required fields: {missing}")
+    if _strict_nonnegative_count(
+        audit["selected_event_count"], "selected_event_count"
+    ) != expected_rows:
+        raise ValueError("feature audit selected_event_count does not match artifacts")
+    if _strict_nonnegative_count(
+        audit["duplicate_event_id_count"], "duplicate_event_id_count"
+    ) != 0:
+        raise ValueError("feature audit duplicate_event_id_count must be zero")
+    if _strict_nonnegative_count(audit["feature_count"], "feature_count") != len(
+        FEATURE_COLUMNS
+    ):
+        raise ValueError("feature audit feature_count does not match frozen features")
+
+    expected_non_finite = {
+        column: int(
+            (~np.isfinite(pd.to_numeric(raw[column], errors="coerce").to_numpy(float))).sum()
+        )
+        for column in FEATURE_COLUMNS
+    }
+    if audit["non_finite_counts"] != expected_non_finite:
+        raise ValueError("feature audit non_finite_counts do not match raw features")
+    positive_counts = _positive_role_counts(role_counts)
+    if audit["role_observation_status_counts"] != positive_counts:
+        raise ValueError(
+            "feature audit role_observation_status_counts do not match sidecar"
+        )
+    if audit["role_observation_status_semantics"] != ROLE_OBSERVATION_STATUS_SEMANTICS:
+        raise ValueError("feature audit role observation semantics are invalid")
+
+    raw_role_counts = audit["role_status_counts"]
+    if not isinstance(raw_role_counts, Mapping) or set(raw_role_counts) != set(ROLES):
+        raise ValueError("feature audit role_status_counts are invalid")
+    normalized_counts: dict[str, dict[str, int]] = {}
+    for role in ROLES:
+        counts = raw_role_counts[role]
+        if not isinstance(counts, Mapping):
+            raise ValueError("feature audit role_status_counts are invalid")
+        normalized = {status: 0 for status in ROLE_STATUSES}
+        for status, value in counts.items():
+            count = _strict_nonnegative_count(value, f"role_status_counts.{role}")
+            normalized_status = (
+                "unobservable"
+                if status == "<missing>"
+                else ROLE_OBSERVATION_STATUS_MAP.get(str(status))
+            )
+            if normalized_status is None:
+                raise ValueError("feature audit role_status_counts are invalid")
+            normalized[normalized_status] += count
+        normalized_counts[role] = normalized
+    if normalized_counts != {role: dict(role_counts[role]) for role in ROLES}:
+        raise ValueError("feature audit role_status_counts do not match sidecar")
+
+    history = audit["pre_history_status_counts"]
+    if not isinstance(history, Mapping) or set(history) != {
+        "complete",
+        "partial",
+        "missing",
+    }:
+        raise ValueError("feature audit pre_history_status_counts are invalid")
+    history_counts = {
+        status: _strict_nonnegative_count(
+            history[status], f"pre_history_status_counts.{status}"
+        )
+        for status in ("complete", "partial", "missing")
+    }
+    if sum(history_counts.values()) != expected_rows:
+        raise ValueError("feature audit pre_history status counts do not sum to events")
+    if history_counts["missing"] != expected_non_finite["cv_a_lon_pre1s_median"]:
+        raise ValueError("feature audit missing history count does not match raw features")
+    reasons = audit["pre_history_reason_counts"]
+    if (
+        not isinstance(reasons, Mapping)
+        or sum(
+            _strict_nonnegative_count(value, "pre_history_reason_counts")
+            for value in reasons.values()
+        )
+        != expected_rows
+    ):
+        raise ValueError("feature audit pre_history reason counts do not sum to events")
+    _strict_nonnegative_count(
+        audit["pre_history_duplicate_row_count"],
+        "pre_history_duplicate_row_count",
+    )
+    if audit["pre_history_duplicate_frame_policy"] != (
+        "median_within_frame_then_median_across_frames"
+    ):
+        raise ValueError("feature audit duplicate-frame policy is invalid")
+
+
+def _verify_bias_crosstabs(
+    crosstabs: pd.DataFrame,
+    assignments: pd.DataFrame,
+    summary: Mapping[str, object],
+) -> None:
+    if crosstabs.columns.tolist() != list(BIAS_COLUMNS) or crosstabs.empty:
+        raise ValueError("bias crosstabs schema is invalid or empty")
+    allowed_pairs = {
+        ("all_events", "clip_id"),
+        ("all_events", "lane_pair"),
+        ("all_events", "target_side"),
+        ("audit_subset", "audit_note_category"),
+    }
+    pairs = set(zip(crosstabs["scope"].astype(str), crosstabs["dimension"].astype(str)))
+    if not pairs.issubset(allowed_pairs):
+        raise ValueError("bias crosstabs contain an invalid scope/dimension")
+    clusters = _integer_series(crosstabs, "cluster", "bias crosstabs")
+    assignment_clusters = _integer_series(
+        assignments, "hdbscan_cluster", "assignments"
+    )
+    assignment_counts = assignment_clusters.value_counts().to_dict()
+    if not set(clusters).issubset(set(assignment_counts)):
+        raise ValueError("bias crosstabs contain an unknown cluster")
+    n = _integer_series(crosstabs, "n", "bias crosstabs")
+    totals = _integer_series(crosstabs, "cluster_total", "bias crosstabs")
+    shares = pd.to_numeric(crosstabs["share"], errors="coerce").to_numpy(float)
+    if (
+        n.le(0).any()
+        or totals.le(0).any()
+        or not np.isfinite(shares).all()
+        or not np.allclose(shares, n.to_numpy(float) / totals.to_numpy(float), atol=1e-12)
+    ):
+        raise ValueError("bias crosstabs share/count/total values are inconsistent")
+    checked = crosstabs.assign(_cluster=clusters, _n=n, _total=totals)
+    for (scope, dimension, cluster), group in checked.groupby(
+        ["scope", "dimension", "_cluster"], sort=False
+    ):
+        if group["_total"].nunique() != 1 or int(group["_n"].sum()) != int(
+            group["_total"].iloc[0]
+        ):
+            raise ValueError("bias crosstabs group totals are inconsistent")
+        total = int(group["_total"].iloc[0])
+        if scope == "all_events" and total != int(assignment_counts[cluster]):
+            raise ValueError("bias all_events total does not match assignments")
+        if scope == "audit_subset" and total > int(assignment_counts[cluster]):
+            raise ValueError("bias audit_subset total exceeds assignment cluster size")
+    all_events = checked.loc[checked["scope"].eq("all_events")]
+    required_all_groups = {
+        (dimension, cluster)
+        for dimension in ("clip_id", "lane_pair", "target_side")
+        for cluster in assignment_counts
+    }
+    if set(zip(all_events["dimension"], all_events["_cluster"])) != required_all_groups:
+        raise ValueError("bias all_events crosstabs are truncated")
+
+    bias_summary = summary.get("bias_audit")
+    if not isinstance(bias_summary, Mapping):
+        raise ValueError("summary bias audit is missing")
+    if bias_summary.get("dimensions") != [
+        "clip_id",
+        "lane_pair",
+        "target_side",
+        "audit_note_category",
+    ] or bias_summary.get("notes_used_for_clustering") is not False:
+        raise ValueError("summary bias audit contract is invalid")
+    if not math.isclose(float(bias_summary.get("concentration_threshold", -1)), 0.5):
+        raise ValueError("summary bias concentration threshold is invalid")
+    audit_rows = checked.loc[checked["scope"].eq("audit_subset")]
+    audited_count = int(
+        audit_rows.groupby("_cluster")["_total"].first().sum()
+    ) if not audit_rows.empty else 0
+    if int(bias_summary.get("audited_event_count", -1)) != audited_count:
+        raise ValueError("summary bias audited event count does not match crosstabs")
+    unmatched = bias_summary.get("unmatched_audit_event_count")
+    if type(unmatched) is not int or unmatched < 0:
+        raise ValueError("summary bias unmatched audit count is invalid")
+    warning_rows = checked.loc[
+        checked["scope"].eq("all_events")
+        & checked["dimension"].isin(("clip_id", "lane_pair"))
+        & checked["share"].gt(0.5)
+    ]
+    expected_warnings = {
+        (
+            int(row["_cluster"]),
+            str(row["dimension"]),
+            str(row["category"]),
+            int(row["_n"]),
+            int(row["_total"]),
+        ): float(row["share"])
+        for _, row in warning_rows.iterrows()
+    }
+    warnings = bias_summary.get("concentration_warnings")
+    if not isinstance(warnings, list) or len(warnings) != len(expected_warnings):
+        raise ValueError("summary bias concentration warnings do not match crosstabs")
+    for warning in warnings:
+        if not isinstance(warning, Mapping):
+            raise ValueError("summary bias concentration warning is malformed")
+        key = (
+            int(warning.get("cluster", 0)),
+            str(warning.get("dimension")),
+            str(warning.get("category")),
+            int(warning.get("n", 0)),
+            int(warning.get("cluster_total", 0)),
+        )
+        if key not in expected_warnings or not math.isclose(
+            float(warning.get("share", -1)), expected_warnings[key], abs_tol=1e-12
+        ):
+            raise ValueError("summary bias concentration warnings do not match crosstabs")
+
+
 def _verify_hdbscan_grid(
     grid: pd.DataFrame,
     *,
@@ -1569,13 +1932,9 @@ def verify_report_output(
         raise ValueError(f"assignments must contain exactly {expected_rows} unique rows")
     if set(raw["event_id"]) != set(assignments["event_id"]):
         raise ValueError("feature matrix and assignments event ID set must match")
-    if (
-        "event_id" not in observation_status
-        or len(observation_status) != expected_rows
-        or observation_status["event_id"].nunique() != expected_rows
-        or set(observation_status["event_id"]) != set(raw["event_id"])
-    ):
-        raise ValueError("feature observation status event ID set must match artifacts")
+    preprocess_frame, role_counts = _verify_observation_status(
+        raw, observation_status
+    )
     required_assignment_columns = {
         "event_id",
         "hdbscan_cluster",
@@ -1636,11 +1995,21 @@ def verify_report_output(
         raise ValueError("summary noise count does not match assignments")
     if "cluster_names" in summary:
         raise ValueError("summary must not fabricate cluster names")
-    preprocessor = json.loads(
-        (destination / "preprocessor.json").read_text(encoding="utf-8")
+    _verify_preprocessor_artifact(
+        destination / "preprocessor.json",
+        preprocess_frame,
+        role_counts,
+        expected_rows=expected_rows,
     )
-    if preprocessor.get("feature_columns") != list(FEATURE_COLUMNS):
-        raise ValueError("preprocessor feature columns do not match the frozen contract")
+    feature_audit = json.loads(
+        (destination / "condition_features_audit.json").read_text(encoding="utf-8")
+    )
+    _verify_feature_audit(
+        feature_audit,
+        raw,
+        role_counts,
+        expected_rows=expected_rows,
+    )
     grid = pd.read_csv(destination / "hdbscan_grid.csv", low_memory=False)
     grid_state = _verify_hdbscan_grid(grid, expected_rows=expected_rows)
     bootstrap = pd.read_csv(
@@ -1675,6 +2044,10 @@ def verify_report_output(
         destination,
         expected_rows=expected_rows,
     )
+    bias_crosstabs = pd.read_csv(
+        destination / "bias_crosstabs.csv", low_memory=False
+    )
+    _verify_bias_crosstabs(bias_crosstabs, assignments, summary)
     _verify_html_resources(destination)
     return {
         "status": "pass",

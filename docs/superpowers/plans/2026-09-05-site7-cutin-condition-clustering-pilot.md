@@ -206,7 +206,7 @@ weight = 1.0 / math.sqrt(len(GROUPS[group]))
 
 Reject duplicate events, missing required columns, infinite transformed values, and non-positive IQR without a deterministic fallback. For a zero-IQR feature, use scale `1.0` and record it in `constant_features`.
 
-- [ ] **Step 4: Run preprocessing tests and the full relevant regression set**
+- [ ] **Step 4: Run the branch-owned Task 1–2 regression set**
 
 Run:
 
@@ -214,8 +214,7 @@ Run:
 TMPDIR=/home/stu1/Projects/SMART/outputs/tmp/pytest \
 conda run -n SMART python -m pytest -q \
   tools/dji_adapter/tests/test_site7_cutin_cluster_features.py \
-  tools/dji_adapter/tests/test_site7_cutin_cluster_preprocess.py \
-  tools/dji_adapter/tests/test_site7_cutin_logical_extract.py
+  tools/dji_adapter/tests/test_site7_cutin_cluster_preprocess.py
 ```
 
 Expected: all tests pass and serialization produces byte-stable JSON for the same input.
@@ -390,7 +389,7 @@ conda run -n SMART python -m tools.dji_adapter.site7_cutin_condition_cluster \
 
 Expected: exit code 0; 50 raw feature rows and 50 assignment rows; report opens without external resources; the smoke run is labelled non-inferential and does not select final parameters.
 
-- [ ] **Step 5: Run all relevant tests**
+- [ ] **Step 5: Run the canonical branch-owned regression gate**
 
 Run:
 
@@ -400,11 +399,12 @@ conda run -n SMART python -m pytest -q \
   tools/dji_adapter/tests/test_site7_cutin_cluster_features.py \
   tools/dji_adapter/tests/test_site7_cutin_cluster_preprocess.py \
   tools/dji_adapter/tests/test_site7_cutin_condition_cluster.py \
-  tools/dji_adapter/tests/test_site7_cutin_cluster_report.py \
-  tools/dji_adapter/tests/test_site7_cutin_logical_extract.py
+  tools/dji_adapter/tests/test_site7_cutin_cluster_report.py
 ```
 
-Expected: all tests pass with no test silently skipped.
+Expected: all 109 branch-owned tests pass with no test silently skipped. The
+upstream workspace-only `test_site7_cutin_logical_extract.py` is absent from
+this branch's `HEAD` and is therefore not part of the canonical gate.
 
 - [ ] **Step 6: Start the full Pilot in tmux**
 

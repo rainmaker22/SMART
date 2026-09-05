@@ -9,7 +9,14 @@ import pandas as pd
 import pytest
 
 from tools.dji_adapter import site7_cutin_cluster_report as report_module
-from tools.dji_adapter.site7_cutin_cluster_features import FEATURE_COLUMNS
+from tools.dji_adapter.site7_cutin_cluster_features import (
+    FEATURE_COLUMNS,
+    ROLE_OBSERVATION_STATUS_SEMANTICS,
+)
+from tools.dji_adapter.site7_cutin_cluster_preprocess import (
+    fit_condition_preprocessor,
+    save_preprocessor,
+)
 from tools.dji_adapter.site7_cutin_cluster_report import (
     OUTCOME_COLUMNS,
     audit_feature_names,
@@ -39,6 +46,8 @@ def _report_fixture_with_noise() -> tuple[pd.DataFrame, pd.DataFrame]:
                 for feature_index, column in enumerate(FEATURE_COLUMNS)
             }
         )
+        for role in ("OL", "OF", "TL", "TF"):
+            row[f"{role}_present"] = 1.0
         rows.append(row)
     events = pd.DataFrame(rows)
     assignments = pd.DataFrame(
@@ -216,6 +225,69 @@ def _write_algorithm_artifacts(
     return hdbscan, baselines
 
 
+def _write_feature_contract_artifacts(
+    output_dir: Path,
+    raw: pd.DataFrame,
+    observation_status: pd.DataFrame,
+) -> dict[str, object]:
+    state = fit_condition_preprocessor(
+        observation_status.merge(raw, on="event_id", validate="one_to_one")
+    )
+    save_preprocessor(state, output_dir / "preprocessor.json")
+    role_counts = {
+        role: {
+            str(status): int(count)
+            for status, count in observation_status[f"{role}_status"]
+            .value_counts()
+            .items()
+        }
+        for role in ("OL", "OF", "TL", "TF")
+    }
+    non_finite_counts = {
+        column: int(
+            (~np.isfinite(pd.to_numeric(raw[column], errors="coerce"))).sum()
+        )
+        for column in FEATURE_COLUMNS
+    }
+    history_missing = non_finite_counts["cv_a_lon_pre1s_median"]
+    audit = {
+        "selected_event_count": len(raw),
+        "duplicate_event_id_count": 0,
+        "pre_history_status_counts": {
+            "complete": len(raw) - history_missing,
+            "partial": 0,
+            "missing": history_missing,
+        },
+        "pre_history_reason_counts": {
+            "available": len(raw) - history_missing,
+            "insufficient_finite_frames": history_missing,
+        },
+        "pre_history_duplicate_row_count": 0,
+        "pre_history_duplicate_frame_policy": (
+            "median_within_frame_then_median_across_frames"
+        ),
+        "non_finite_counts": non_finite_counts,
+        "role_status_counts": {
+            role: {
+                (
+                    "present"
+                    if status == "observed-present"
+                    else status
+                ): count
+                for status, count in counts.items()
+            }
+            for role, counts in role_counts.items()
+        },
+        "role_observation_status_counts": role_counts,
+        "role_observation_status_semantics": ROLE_OBSERVATION_STATUS_SEMANTICS,
+        "feature_count": len(FEATURE_COLUMNS),
+    }
+    (output_dir / "condition_features_audit.json").write_text(
+        json.dumps(audit) + "\n"
+    )
+    return state.to_dict()
+
+
 def test_static_report_is_local_and_smoke_is_non_inferential(tmp_path: Path) -> None:
     events, assignments = _report_fixture_with_noise()
     events["clip_id"] = ["clip-a", "clip-a", "clip-b", "clip-c"]
@@ -260,7 +332,7 @@ def test_verify_checks_event_ids_features_summary_and_local_assets(
     raw = events.loc[:, ["event_id", *FEATURE_COLUMNS]]
     raw.to_csv(tmp_path / "feature_matrix_raw.csv", index=False)
     assignments.to_csv(tmp_path / "assignments.csv", index=False)
-    pd.DataFrame(
+    observation_status = pd.DataFrame(
         {
             "event_id": events["event_id"],
             **{
@@ -268,10 +340,13 @@ def test_verify_checks_event_ids_features_summary_and_local_assets(
                 for role in ("OL", "OF", "TL", "TF")
             },
         }
-    ).to_csv(tmp_path / "feature_observation_status.csv", index=False)
-    (tmp_path / "condition_features_audit.json").write_text("{}\n")
-    preprocessor = {"feature_columns": list(FEATURE_COLUMNS)}
-    (tmp_path / "preprocessor.json").write_text(json.dumps(preprocessor) + "\n")
+    )
+    observation_status.to_csv(
+        tmp_path / "feature_observation_status.csv", index=False
+    )
+    preprocessor = _write_feature_contract_artifacts(
+        tmp_path, raw, observation_status
+    )
     hdbscan, baselines = _write_algorithm_artifacts(tmp_path)
     write_cluster_report(
         tmp_path,
@@ -319,7 +394,7 @@ def _write_valid_verifier_bundle(
     raw = events.loc[:, ["event_id", *FEATURE_COLUMNS]]
     raw.to_csv(output_dir / "feature_matrix_raw.csv", index=False)
     assignments.to_csv(output_dir / "assignments.csv", index=False)
-    pd.DataFrame(
+    observation_status = pd.DataFrame(
         {
             "event_id": events["event_id"],
             **{
@@ -327,10 +402,13 @@ def _write_valid_verifier_bundle(
                 for role in ("OL", "OF", "TL", "TF")
             },
         }
-    ).to_csv(output_dir / "feature_observation_status.csv", index=False)
-    (output_dir / "condition_features_audit.json").write_text("{}\n")
-    preprocessor = {"feature_columns": list(FEATURE_COLUMNS)}
-    (output_dir / "preprocessor.json").write_text(json.dumps(preprocessor) + "\n")
+    )
+    observation_status.to_csv(
+        output_dir / "feature_observation_status.csv", index=False
+    )
+    preprocessor = _write_feature_contract_artifacts(
+        output_dir, raw, observation_status
+    )
     hdbscan, baselines = _write_algorithm_artifacts(output_dir)
     write_cluster_report(
         output_dir,
@@ -669,6 +747,114 @@ def test_verify_rejects_summary_metric_drift(
         )
 
 
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("illegal", "role status"),
+        ("contradiction", "conflicts|requires"),
+    ],
+)
+def test_verify_rejects_invalid_or_contradictory_role_status(
+    verifier_bundle: Path,
+    mutation: str,
+    message: str,
+) -> None:
+    path = verifier_bundle / "feature_observation_status.csv"
+    status = pd.read_csv(path)
+    status.loc[0, "OL_status"] = (
+        "invalid-status" if mutation == "illegal" else "observed-absent"
+    )
+    status.to_csv(path, index=False)
+
+    with pytest.raises(ValueError, match=message):
+        verify_report_output(
+            verifier_bundle,
+            expected_rows=4,
+            expected_mode="smoke",
+        )
+
+
+@pytest.mark.parametrize(
+    ("field", "mutate", "message"),
+    [
+        ("weights", "cv_speed_T1", "preprocessor|weights"),
+        ("fit_event_count", None, "fit_event_count"),
+    ],
+)
+def test_verify_rejects_tampered_preprocessor_state(
+    verifier_bundle: Path,
+    field: str,
+    mutate: str | None,
+    message: str,
+) -> None:
+    path = verifier_bundle / "preprocessor.json"
+    state = json.loads(path.read_text())
+    if mutate is None:
+        state[field] = 999
+    else:
+        state[field][mutate] *= 2.0
+    path.write_text(json.dumps(state) + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        verify_report_output(
+            verifier_bundle,
+            expected_rows=4,
+            expected_mode="smoke",
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("empty", "feature audit"),
+        ("count", "selected_event_count"),
+    ],
+)
+def test_verify_rejects_empty_or_inconsistent_feature_audit(
+    verifier_bundle: Path,
+    mutation: str,
+    message: str,
+) -> None:
+    path = verifier_bundle / "condition_features_audit.json"
+    audit = {} if mutation == "empty" else json.loads(path.read_text())
+    if mutation == "count":
+        audit["selected_event_count"] = 999
+    path.write_text(json.dumps(audit) + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        verify_report_output(
+            verifier_bundle,
+            expected_rows=4,
+            expected_mode="smoke",
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "bad_value", "message"),
+    [
+        ("share", 0.123, "bias.*share"),
+        ("cluster_total", 999, "bias.*total"),
+    ],
+)
+def test_verify_rejects_tampered_bias_crosstabs(
+    verifier_bundle: Path,
+    column: str,
+    bad_value: object,
+    message: str,
+) -> None:
+    path = verifier_bundle / "bias_crosstabs.csv"
+    bias = pd.read_csv(path)
+    bias.loc[0, column] = bad_value
+    bias.to_csv(path, index=False)
+
+    with pytest.raises(ValueError, match=message):
+        verify_report_output(
+            verifier_bundle,
+            expected_rows=4,
+            expected_mode="smoke",
+        )
+
+
 def test_verify_accepts_one_bootstrap_valid_selected_solution(tmp_path: Path) -> None:
     n_events = 100
     events = pd.DataFrame(
@@ -682,6 +868,8 @@ def test_verify_accepts_one_bootstrap_valid_selected_solution(tmp_path: Path) ->
     events["prev_lane_id"] = 1
     events["new_lane_id"] = 2
     events["target_side"] = "left"
+    for role in ("OL", "OF", "TL", "TF"):
+        events[f"{role}_present"] = 1.0
     assignments = pd.DataFrame(
         {
             "event_id": events["event_id"],
@@ -695,12 +883,21 @@ def test_verify_accepts_one_bootstrap_valid_selected_solution(tmp_path: Path) ->
     raw = events.loc[:, ["event_id", *FEATURE_COLUMNS]]
     raw.to_csv(tmp_path / "feature_matrix_raw.csv", index=False)
     assignments.to_csv(tmp_path / "assignments.csv", index=False)
-    pd.DataFrame({"event_id": events["event_id"]}).to_csv(
+    observation_status = pd.DataFrame(
+        {
+            "event_id": events["event_id"],
+            **{
+                f"{role}_status": ["observed-present"] * n_events
+                for role in ("OL", "OF", "TL", "TF")
+            },
+        }
+    )
+    observation_status.to_csv(
         tmp_path / "feature_observation_status.csv", index=False
     )
-    (tmp_path / "condition_features_audit.json").write_text("{}\n")
-    preprocessor = {"feature_columns": list(FEATURE_COLUMNS)}
-    (tmp_path / "preprocessor.json").write_text(json.dumps(preprocessor) + "\n")
+    preprocessor = _write_feature_contract_artifacts(
+        tmp_path, raw, observation_status
+    )
     hdbscan, baselines = _write_algorithm_artifacts(
         tmp_path,
         n_events=n_events,

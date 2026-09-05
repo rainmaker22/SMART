@@ -53,6 +53,7 @@ class PreprocessorState:
     """Frozen fit parameters and missingness audit for one training split."""
 
     schema_version: int
+    fit_event_count: int
     feature_columns: tuple[str, ...]
     p1_caps: dict[str, float]
     p99_caps: dict[str, float]
@@ -70,6 +71,7 @@ class PreprocessorState:
         """Return a JSON-compatible representation with explicit feature order."""
         return {
             "schema_version": self.schema_version,
+            "fit_event_count": self.fit_event_count,
             "feature_columns": list(self.feature_columns),
             "p1_caps": dict(self.p1_caps),
             "p99_caps": dict(self.p99_caps),
@@ -88,36 +90,66 @@ class PreprocessorState:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> "PreprocessorState":
-        """Construct state from decoded JSON and normalize scalar types."""
+        """Construct state from decoded JSON without coercing invalid types."""
         try:
+            _validate_json_object(payload, "preprocessor state")
+            expected_fields = {
+                "schema_version",
+                "fit_event_count",
+                "feature_columns",
+                "p1_caps",
+                "p99_caps",
+                "inv_ttc_p99_caps",
+                "medians",
+                "iqrs",
+                "log_clearance_flags",
+                "imputation_values",
+                "weights",
+                "constant_features",
+                "role_status_counts",
+                "role_missingness_policy",
+            }
+            actual_fields = set(payload)
+            if actual_fields != expected_fields:
+                raise ValueError(
+                    "preprocessor state fields differ from schema: "
+                    f"missing={sorted(expected_fields - actual_fields)}, "
+                    f"extra={sorted(actual_fields - expected_fields)}"
+                )
             state = cls(
-                schema_version=int(payload["schema_version"]),
-                feature_columns=tuple(str(value) for value in payload["feature_columns"]),
-                p1_caps=_float_mapping(payload["p1_caps"]),
-                p99_caps=_float_mapping(payload["p99_caps"]),
-                inv_ttc_p99_caps=_float_mapping(payload["inv_ttc_p99_caps"]),
-                medians=_float_mapping(payload["medians"]),
-                iqrs=_float_mapping(payload["iqrs"]),
-                log_clearance_flags={
-                    str(key): bool(value)
-                    for key, value in payload["log_clearance_flags"].items()
-                },
-                imputation_values=_float_mapping(payload["imputation_values"]),
-                weights=_float_mapping(payload["weights"]),
-                constant_features=tuple(
-                    str(value) for value in payload["constant_features"]
+                schema_version=_strict_integer(
+                    payload["schema_version"], "schema_version"
                 ),
-                role_status_counts={
-                    str(role): {
-                        str(status): int(count)
-                        for status, count in counts.items()
-                    }
-                    for role, counts in payload["role_status_counts"].items()
-                },
-                role_missingness_policy={
-                    str(key): str(value)
-                    for key, value in payload["role_missingness_policy"].items()
-                },
+                fit_event_count=_strict_integer(
+                    payload["fit_event_count"], "fit_event_count"
+                ),
+                feature_columns=_strict_string_sequence(
+                    payload["feature_columns"], "feature_columns"
+                ),
+                p1_caps=_strict_float_mapping(payload["p1_caps"], "p1_caps"),
+                p99_caps=_strict_float_mapping(payload["p99_caps"], "p99_caps"),
+                inv_ttc_p99_caps=_strict_float_mapping(
+                    payload["inv_ttc_p99_caps"], "inv_ttc_p99_caps"
+                ),
+                medians=_strict_float_mapping(payload["medians"], "medians"),
+                iqrs=_strict_float_mapping(payload["iqrs"], "iqrs"),
+                log_clearance_flags=_strict_bool_mapping(
+                    payload["log_clearance_flags"], "log_clearance_flags"
+                ),
+                imputation_values=_strict_float_mapping(
+                    payload["imputation_values"], "imputation_values"
+                ),
+                weights=_strict_float_mapping(payload["weights"], "weights"),
+                constant_features=_strict_string_sequence(
+                    payload["constant_features"], "constant_features"
+                ),
+                role_status_counts=_strict_role_status_counts(
+                    payload["role_status_counts"]
+                ),
+                role_missingness_policy=_strict_string_mapping(
+                    payload["role_missingness_policy"],
+                    "role_missingness_policy",
+                ),
             )
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise ValueError(f"Invalid preprocessor state: {error}") from error
@@ -125,8 +157,58 @@ class PreprocessorState:
         return state
 
 
-def _float_mapping(values: Mapping[str, object]) -> dict[str, float]:
-    return {str(key): float(value) for key, value in values.items()}
+def _validate_json_object(value: object, name: str) -> None:
+    if type(value) is not dict:
+        raise ValueError(f"{name} must be an object")
+    if any(type(key) is not str for key in value):
+        raise ValueError(f"{name} keys must be strings")
+
+
+def _strict_integer(value: object, name: str) -> int:
+    if type(value) is not int:
+        raise ValueError(f"{name} must be an integer")
+    return value
+
+
+def _strict_string_sequence(value: object, name: str) -> tuple[str, ...]:
+    if type(value) is not list:
+        raise ValueError(f"{name} must be an array")
+    if any(type(item) is not str for item in value):
+        raise ValueError(f"{name} values must be strings")
+    return tuple(value)
+
+
+def _strict_float_mapping(value: object, name: str) -> dict[str, float]:
+    _validate_json_object(value, name)
+    if any(type(item) not in (int, float) for item in value.values()):
+        raise ValueError(f"{name} values must be numbers")
+    return {key: float(item) for key, item in value.items()}
+
+
+def _strict_bool_mapping(value: object, name: str) -> dict[str, bool]:
+    _validate_json_object(value, name)
+    if any(type(item) is not bool for item in value.values()):
+        raise ValueError(f"{name} values must be booleans")
+    return dict(value)
+
+
+def _strict_string_mapping(value: object, name: str) -> dict[str, str]:
+    _validate_json_object(value, name)
+    if any(type(item) is not str for item in value.values()):
+        raise ValueError(f"{name} values must be strings")
+    return dict(value)
+
+
+def _strict_role_status_counts(value: object) -> dict[str, dict[str, int]]:
+    name = "role_status_counts"
+    _validate_json_object(value, name)
+    result: dict[str, dict[str, int]] = {}
+    for role, counts in value.items():
+        _validate_json_object(counts, f"{name}.{role}")
+        if any(type(count) is not int for count in counts.values()):
+            raise ValueError(f"{name} values must be integers")
+        result[role] = dict(counts)
+    return result
 
 
 def _require_columns(frame: pd.DataFrame, columns: Sequence[str]) -> None:
@@ -277,6 +359,7 @@ def fit_condition_preprocessor(frame: pd.DataFrame) -> PreprocessorState:
 
     state = PreprocessorState(
         schema_version=1,
+        fit_event_count=len(frame),
         feature_columns=FEATURE_COLUMNS,
         p1_caps=p1_caps,
         p99_caps=p99_caps,
@@ -317,8 +400,14 @@ def _validate_finite_mapping(name: str, values: Mapping[str, float]) -> None:
 
 
 def _validate_state(state: PreprocessorState) -> None:
+    if type(state.schema_version) is not int:
+        raise ValueError("schema_version must be an integer")
+    if type(state.fit_event_count) is not int:
+        raise ValueError("fit_event_count must be an integer")
     if state.schema_version != 1:
         raise ValueError(f"Unsupported preprocessor schema_version: {state.schema_version}")
+    if state.fit_event_count <= 0:
+        raise ValueError("fit_event_count must be positive")
     if state.feature_columns != FEATURE_COLUMNS:
         raise ValueError("Preprocessor feature order does not match FEATURE_COLUMNS")
 
@@ -345,6 +434,21 @@ def _validate_state(state: PreprocessorState) -> None:
         ("weights", state.weights),
     ):
         _validate_finite_mapping(name, values)
+    expected_weights = _feature_weights()
+    mismatched_weights = [
+        column
+        for column in FEATURE_COLUMNS
+        if not math.isclose(
+            state.weights[column],
+            expected_weights[column],
+            rel_tol=1e-12,
+            abs_tol=1e-15,
+        )
+    ]
+    if mismatched_weights:
+        raise ValueError(
+            f"Preprocessor weights do not match frozen groups: {mismatched_weights}"
+        )
     invalid_iqrs = [column for column, value in state.iqrs.items() if value <= 0.0]
     if invalid_iqrs:
         raise ValueError(f"Preprocessor state has non-positive IQR: {invalid_iqrs}")
@@ -361,13 +465,36 @@ def _validate_state(state: PreprocessorState) -> None:
         column: column in CLEARANCE_COLUMNS for column in CONTINUOUS_COLUMNS
     }:
         raise ValueError("Preprocessor log-clearance flags do not match the contract")
+    if len(state.constant_features) != len(set(state.constant_features)):
+        raise ValueError("constant_features must be unique")
     if not set(state.constant_features).issubset(CONTINUOUS_COLUMNS):
         raise ValueError("constant_features contains a non-continuous feature")
+    expected_constant_order = tuple(
+        column for column in FEATURE_COLUMNS if column in set(state.constant_features)
+    )
+    if state.constant_features != expected_constant_order:
+        raise ValueError("constant_features must follow feature order")
+    invalid_constant_scales = [
+        column for column in state.constant_features if state.iqrs[column] != 1.0
+    ]
+    if invalid_constant_scales:
+        raise ValueError(
+            "constant_features must use unit IQR fallback: "
+            f"{invalid_constant_scales}"
+        )
     if set(state.role_status_counts) != set(ROLES):
         raise ValueError("role_status_counts must contain all four roles")
     for role, counts in state.role_status_counts.items():
-        if set(counts) != set(ROLE_STATUSES) or any(count < 0 for count in counts.values()):
+        if set(counts) != set(ROLE_STATUSES):
             raise ValueError(f"Invalid role_status_counts for {role}")
+        if any(type(count) is not int for count in counts.values()):
+            raise ValueError("role_status_counts values must be integers")
+        if any(count < 0 for count in counts.values()):
+            raise ValueError(f"Invalid role_status_counts for {role}")
+        if sum(counts.values()) != state.fit_event_count:
+            raise ValueError(
+                f"role_status_counts for {role} must sum to fit_event_count"
+            )
     if state.role_missingness_policy != ROLE_MISSINGNESS_POLICY:
         raise ValueError("role_missingness_policy does not match the contract")
 

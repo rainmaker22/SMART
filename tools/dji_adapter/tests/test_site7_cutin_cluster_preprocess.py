@@ -248,3 +248,125 @@ def test_transform_rejects_non_positive_iqr_state(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="non-positive IQR"):
         load_preprocessor(path)
+
+
+def test_load_rejects_tampered_group_weight(tmp_path: Path) -> None:
+    frame = make_complete_feature_frame()
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(frame), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["weights"]["OL_present"] = 123.0
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="weights do not match frozen groups"):
+        load_preprocessor(path)
+
+
+def test_fit_event_count_is_serialized_and_round_trips(tmp_path: Path) -> None:
+    frame = make_complete_feature_frame()
+    path = tmp_path / "preprocessor.json"
+    state = fit_condition_preprocessor(frame)
+    save_preprocessor(state, path)
+
+    assert state.fit_event_count == 5
+    assert json.loads(path.read_text(encoding="utf-8"))["fit_event_count"] == 5
+    assert load_preprocessor(path).fit_event_count == 5
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (
+            lambda payload: payload.__setitem__("schema_version", True),
+            "schema_version must be an integer",
+        ),
+        (
+            lambda payload: payload["log_clearance_flags"].__setitem__(
+                "OL_clearance_T1", "false"
+            ),
+            "log_clearance_flags values must be booleans",
+        ),
+        (
+            lambda payload: payload["medians"].__setitem__(
+                "cv_speed_T1", str(payload["medians"]["cv_speed_T1"])
+            ),
+            "medians values must be numbers",
+        ),
+        (
+            lambda payload: payload["role_status_counts"]["OL"].__setitem__(
+                "observed-present", 5.0
+            ),
+            "role_status_counts values must be integers",
+        ),
+    ],
+)
+def test_load_rejects_json_scalar_type_coercion(
+    tmp_path: Path,
+    mutate,
+    message: str,
+) -> None:
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(make_complete_feature_frame()), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    mutate(payload)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match=message):
+        load_preprocessor(path)
+
+
+def test_load_rejects_role_count_total_inconsistent_with_fit_count(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(make_complete_feature_frame()), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["fit_event_count"] = 5
+    payload["role_status_counts"]["OF"]["observed-present"] = 4
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must sum to fit_event_count"):
+        load_preprocessor(path)
+
+
+def test_load_rejects_duplicate_constant_features(tmp_path: Path) -> None:
+    frame = make_complete_feature_frame()
+    frame["local_density_100m_T1"] = 12.0
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(frame), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["constant_features"] = [
+        "local_density_100m_T1",
+        "local_density_100m_T1",
+    ]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="constant_features must be unique"):
+        load_preprocessor(path)
+
+
+def test_load_rejects_constant_feature_without_unit_iqr_fallback(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(make_complete_feature_frame()), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["constant_features"] = ["cv_speed_T1"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="must use unit IQR fallback"):
+        load_preprocessor(path)
+
+
+def test_load_rejects_constant_features_out_of_feature_order(tmp_path: Path) -> None:
+    frame = make_complete_feature_frame()
+    frame["cv_a_lon_pre1s_median"] = 1.0
+    frame["local_density_100m_T1"] = 12.0
+    path = tmp_path / "preprocessor.json"
+    save_preprocessor(fit_condition_preprocessor(frame), path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["constant_features"] = list(reversed(payload["constant_features"]))
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="constant_features must follow feature order"):
+        load_preprocessor(path)

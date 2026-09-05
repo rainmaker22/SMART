@@ -336,6 +336,59 @@ def test_single_cluster_bootstrap_refits_are_invalid(
     assert all(stability[f"bootstrap_refit_{index}_valid"] == 0.0 for index in range(5))
 
 
+def test_bootstrap_ari_penalizes_noise_cluster_flips_on_full_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class NoiseFlippingHDBSCAN:
+        next_refit = 0
+
+        def __init__(self, **kwargs) -> None:
+            self.refit_index = self.next_refit
+            type(self).next_refit += 1
+            self.cluster_persistence_ = np.array([0.8, 0.8], dtype=float)
+
+        def fit_predict(self, matrix: np.ndarray) -> np.ndarray:
+            event_indices = matrix[:, 0].astype(np.int64)
+            labels = (event_indices >= 100).astype(np.int64)
+            noise = (
+                (event_indices * 13 + self.refit_index * 29) % 97
+            ) < 24
+            labels[noise] = -1
+            self.probabilities_ = np.where(noise, 0.0, 1.0)
+            return labels
+
+    monkeypatch.setattr(cluster_module.hdbscan, "HDBSCAN", NoiseFlippingHDBSCAN)
+    matrix = np.column_stack(
+        [np.arange(200, dtype=float), np.zeros(200, dtype=float)]
+    )
+
+    stability = bootstrap_stability(
+        matrix,
+        {"min_cluster_size": 10, "min_samples": 1},
+        seed=20260905,
+    )
+
+    assert stability["bootstrap_valid_refit_count"] == 5.0
+    assert stability["bootstrap_pair_count"] == 10.0
+    assert stability["bootstrap_is_valid"] == 1.0
+    assert stability["bootstrap_mean_ari"] == pytest.approx(
+        0.3566536505,
+        abs=1e-9,
+    )
+    assert stability["bootstrap_min_ari"] == pytest.approx(
+        0.2786037722,
+        abs=1e-9,
+    )
+    assert stability["bootstrap_mean_noise_agreement"] == pytest.approx(
+        0.5791197193,
+        abs=1e-9,
+    )
+    assert stability["bootstrap_mean_noise_flip_rate"] == pytest.approx(
+        0.4208802807,
+        abs=1e-9,
+    )
+
+
 def test_baselines_are_reproducible() -> None:
     matrix = make_three_cluster_matrix(seed=5, samples_per_cluster=120)
 

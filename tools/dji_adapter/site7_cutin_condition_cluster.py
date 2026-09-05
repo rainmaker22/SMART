@@ -47,6 +47,8 @@ _BOOTSTRAP_PAIR_AUDIT_COLUMNS = tuple(
         "comparable_non_noise",
         "first_clusters",
         "second_clusters",
+        "noise_agreement",
+        "noise_flip_rate",
         "valid",
         "ari",
     )
@@ -84,6 +86,10 @@ _HDBSCAN_METRIC_COLUMNS = (
     "bootstrap_min_overlap",
     "bootstrap_mean_comparable_non_noise",
     "bootstrap_min_comparable_non_noise",
+    "bootstrap_mean_noise_agreement",
+    "bootstrap_min_noise_agreement",
+    "bootstrap_mean_noise_flip_rate",
+    "bootstrap_max_noise_flip_rate",
     "bootstrap_partial_mean_ari",
     "bootstrap_mean_ari",
     "bootstrap_min_ari",
@@ -329,6 +335,10 @@ def _empty_bootstrap_audit() -> dict[str, object]:
         "bootstrap_min_overlap": float("nan"),
         "bootstrap_mean_comparable_non_noise": float("nan"),
         "bootstrap_min_comparable_non_noise": float("nan"),
+        "bootstrap_mean_noise_agreement": float("nan"),
+        "bootstrap_min_noise_agreement": float("nan"),
+        "bootstrap_mean_noise_flip_rate": float("nan"),
+        "bootstrap_max_noise_flip_rate": float("nan"),
         "bootstrap_partial_mean_ari": float("nan"),
         "bootstrap_mean_ari": float("nan"),
         "bootstrap_min_ari": float("nan"),
@@ -444,6 +454,8 @@ def bootstrap_stability(
     aris: list[float] = []
     overlaps: list[int] = []
     comparable_counts: list[int] = []
+    noise_agreements: list[float] = []
+    noise_flip_rates: list[float] = []
     for first_index, second_index in combinations(range(BOOTSTRAP_REPEATS), 2):
         first_indices, first_labels, first_valid = refits[first_index]
         second_indices, second_labels, second_valid = refits[second_index]
@@ -461,19 +473,34 @@ def bootstrap_stability(
         comparable_counts.append(comparable_count)
         first_cluster_count = len(np.unique(first_overlap_labels[comparable]))
         second_cluster_count = len(np.unique(second_overlap_labels[comparable]))
+        noise_agreement = (
+            float(
+                np.mean(
+                    (first_overlap_labels == -1)
+                    == (second_overlap_labels == -1)
+                )
+            )
+            if len(overlap)
+            else float("nan")
+        )
+        noise_flip_rate = (
+            float(1.0 - noise_agreement)
+            if math.isfinite(noise_agreement)
+            else float("nan")
+        )
+        noise_agreements.append(noise_agreement)
+        noise_flip_rates.append(noise_flip_rate)
         pair_valid = (
             first_valid
             and second_valid
-            and comparable_count >= 2
-            and first_cluster_count >= 2
-            and second_cluster_count >= 2
+            and len(overlap) >= 2
         )
         ari = float("nan")
         if pair_valid:
             ari = float(
                 adjusted_rand_score(
-                    first_overlap_labels[comparable],
-                    second_overlap_labels[comparable],
+                    first_overlap_labels,
+                    second_overlap_labels,
                 )
             )
             pair_valid = math.isfinite(ari)
@@ -486,6 +513,8 @@ def bootstrap_stability(
                 f"{pair_prefix}_comparable_non_noise": float(comparable_count),
                 f"{pair_prefix}_first_clusters": float(first_cluster_count),
                 f"{pair_prefix}_second_clusters": float(second_cluster_count),
+                f"{pair_prefix}_noise_agreement": noise_agreement,
+                f"{pair_prefix}_noise_flip_rate": noise_flip_rate,
                 f"{pair_prefix}_valid": float(pair_valid),
                 f"{pair_prefix}_ari": ari,
             }
@@ -524,6 +553,26 @@ def bootstrap_stability(
             "bootstrap_min_comparable_non_noise": (
                 float(min(comparable_counts))
                 if comparable_counts
+                else float("nan")
+            ),
+            "bootstrap_mean_noise_agreement": (
+                float(np.mean(noise_agreements))
+                if noise_agreements
+                else float("nan")
+            ),
+            "bootstrap_min_noise_agreement": (
+                float(min(noise_agreements))
+                if noise_agreements
+                else float("nan")
+            ),
+            "bootstrap_mean_noise_flip_rate": (
+                float(np.mean(noise_flip_rates))
+                if noise_flip_rates
+                else float("nan")
+            ),
+            "bootstrap_max_noise_flip_rate": (
+                float(max(noise_flip_rates))
+                if noise_flip_rates
                 else float("nan")
             ),
             "bootstrap_partial_mean_ari": partial_mean_ari,

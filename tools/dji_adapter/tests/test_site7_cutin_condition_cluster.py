@@ -1,8 +1,12 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from tools.dji_adapter import site7_cutin_condition_cluster as cluster_module
+from tools.dji_adapter.site7_cutin_cluster_features import FEATURE_COLUMNS
 from tools.dji_adapter.site7_cutin_condition_cluster import (
     bootstrap_stability,
     fit_baselines,
@@ -532,3 +536,259 @@ def test_baselines_reject_invalid_or_impossible_candidate_k(candidate_k) -> None
 
     with pytest.raises(ValueError, match="candidate_k"):
         fit_baselines(matrix, candidate_k=candidate_k)
+
+
+def _orchestration_events(row_count: int = 50) -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for index in range(row_count):
+        row: dict[str, object] = {
+            "event_id": f"event-{index}",
+            "membership_status": "pass",
+            "qc_status": "pass",
+            "clip_id": f"clip-{index % 3}",
+            "prev_lane_id": index % 2,
+            "new_lane_id": index % 2 + 1,
+            "target_side": "left" if index % 2 else "right",
+            "d_Tcross": float(index),
+            "d_T5": float(index + 1),
+        }
+        for role in ("OL", "OF", "TL", "TF"):
+            row[f"{role}_status"] = "present"
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _orchestration_features(events: pd.DataFrame) -> pd.DataFrame:
+    features = pd.DataFrame({"event_id": events["event_id"]})
+    for feature_index, column in enumerate(FEATURE_COLUMNS):
+        if column.endswith("_present"):
+            features[column] = 1
+        else:
+            features[column] = (
+                np.arange(len(events), dtype=float) / 10.0 + feature_index
+            )
+    return features
+
+
+def test_smoke_cli_uses_metric_assignment_keys_and_winner_k(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = _orchestration_events()
+    events_path = tmp_path / "events.csv"
+    output_dir = tmp_path / "output"
+    (tmp_path / "tracks").mkdir()
+    events.to_csv(events_path, index=False)
+    raw_features = _orchestration_features(events)
+    hdbscan_labels = np.array([0] * 20 + [1] * 20 + [-1] * 10, dtype=int)
+    hdbscan_probabilities = np.where(hdbscan_labels == -1, 0.0, 0.85)
+    observed_selected_k: list[int | None] = []
+
+    def fake_build_condition_features(frame, tracks_root):
+        return raw_features.copy(), {"selected_event_count": len(frame)}
+
+    def fake_scan_hdbscan(matrix, event_ids, seed=20260905):
+        metrics = pd.DataFrame(
+            [
+                {
+                    "grid_order": 0,
+                    "configuration_id": "winner",
+                    "assignment_key": "labels-from-metrics",
+                    "probability_key": "probabilities-from-metrics",
+                    "min_cluster_size": 50,
+                    "min_samples": 10,
+                    "n_clusters": 2,
+                    "n_noise": 10,
+                    "coverage": 0.8,
+                    "bootstrap_mean_ari": 0.9,
+                    "selection_status": "selected_stable_solution",
+                    "is_selected": True,
+                }
+            ]
+        )
+        return metrics, {
+            "labels-from-metrics": hdbscan_labels,
+            "probabilities-from-metrics": hdbscan_probabilities,
+        }
+
+    def fake_fit_baselines(
+        matrix,
+        candidate_k,
+        seed=20260905,
+        *,
+        selected_hdbscan_k=None,
+    ):
+        observed_selected_k.append(selected_hdbscan_k)
+        labels = np.arange(len(matrix), dtype=int) % 2
+        posterior = np.column_stack(
+            [np.where(labels == 0, 0.9, 0.1), np.where(labels == 1, 0.9, 0.1)]
+        )
+        metrics = pd.DataFrame(
+            [
+                {
+                    "algorithm": "gmm",
+                    "k": 2,
+                    "assignment_key": "gmm-picked-labels",
+                    "probability_key": "gmm-picked-probability",
+                    "posterior_key": "gmm-picked-posterior",
+                    "fit_status": "ok",
+                    "selection_basis": "lowest_bic",
+                    "is_selected": True,
+                },
+                {
+                    "algorithm": "kmeans",
+                    "k": 2,
+                    "assignment_key": "kmeans-picked-labels",
+                    "probability_key": "",
+                    "posterior_key": "",
+                    "fit_status": "ok",
+                    "selection_basis": "hdbscan_selected_k",
+                    "is_selected": True,
+                },
+            ]
+        )
+        return metrics, {
+            "gmm-picked-labels": labels,
+            "gmm-picked-probability": posterior.max(axis=1),
+            "gmm-picked-posterior": posterior,
+            "kmeans-picked-labels": 1 - labels,
+        }
+
+    monkeypatch.setattr(
+        cluster_module,
+        "build_condition_features",
+        fake_build_condition_features,
+        raising=False,
+    )
+    monkeypatch.setattr(cluster_module, "scan_hdbscan", fake_scan_hdbscan)
+    monkeypatch.setattr(cluster_module, "fit_baselines", fake_fit_baselines)
+
+    assert cluster_module.main(
+        [
+            "--events-csv",
+            str(events_path),
+            "--tracks-root",
+            str(tmp_path / "tracks"),
+            "--output-dir",
+            str(output_dir),
+            "--limit",
+            "50",
+            "--smoke",
+        ]
+    ) == 0
+
+    assert observed_selected_k == [2]
+    assignments = pd.read_csv(output_dir / "assignments.csv")
+    assert assignments["hdbscan_cluster"].tolist() == hdbscan_labels.tolist()
+    assert assignments["membership_probability"].tolist() == pytest.approx(
+        hdbscan_probabilities.tolist()
+    )
+    assert assignments["noise"].tolist() == (hdbscan_labels == -1).tolist()
+    assert assignments["hdbscan_configuration_id"].unique().tolist() == ["winner"]
+    assert assignments["hdbscan_assignment_role"].unique().tolist() == [
+        "smoke_diagnostic_not_final"
+    ]
+    assert assignments["gmm_cluster"].tolist() == (
+        np.arange(50) % 2
+    ).tolist()
+    assert "gmm_membership_probability" in assignments
+    assert "kmeans_k2_cluster" in assignments
+    posterior = np.load(output_dir / "gmm_selected_posterior.npz")
+    assert posterior["posterior"].shape == (50, 2)
+    summary = json.loads((output_dir / "summary.json").read_text())
+    assert summary["run_mode"] == "smoke"
+    assert summary["non_inferential"] is True
+    assert summary["selected_hdbscan"] is None
+    assert summary["assignment_provenance"] == {
+        "configuration_id": "winner",
+        "role": "smoke_diagnostic_not_final",
+    }
+
+
+def test_no_solution_assignment_uses_recorded_diagnostic_keys_without_refit(
+    tmp_path: Path,
+) -> None:
+    event_ids = ["a", "b", "c", "d"]
+    labels = np.array([0, 0, 1, -1], dtype=int)
+    probabilities = np.array([0.8, 0.7, 0.9, 0.0])
+    metrics = pd.DataFrame(
+        [
+            {
+                "grid_order": 0,
+                "configuration_id": "diagnostic",
+                "assignment_key": "diagnostic-label-key",
+                "probability_key": "diagnostic-probability-key",
+                "fit_status": "ok",
+                "coverage": 0.75,
+                "mean_persistence": 0.5,
+                "selection_status": "no_stable_discrete_solution",
+                "is_selected": False,
+            }
+        ]
+    )
+
+    assignments = cluster_module._assemble_event_assignments(
+        event_ids,
+        metrics,
+        {
+            "diagnostic-label-key": labels,
+            "diagnostic-probability-key": probabilities,
+        },
+        pd.DataFrame(columns=["algorithm", "is_selected"]),
+        {},
+        tmp_path,
+        run_mode="full",
+    )
+
+    assert assignments["hdbscan_cluster"].tolist() == labels.tolist()
+    assert assignments["membership_probability"].tolist() == probabilities.tolist()
+    assert assignments["hdbscan_configuration_id"].unique().tolist() == [
+        "diagnostic"
+    ]
+    assert assignments["hdbscan_assignment_role"].unique().tolist() == [
+        "diagnostic_reference_not_selected"
+    ]
+
+
+def test_cli_does_not_expose_parameter_grid_override(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit):
+        cluster_module.main(
+            [
+                "--events-csv",
+                str(tmp_path / "events.csv"),
+                "--tracks-root",
+                str(tmp_path / "tracks"),
+                "--output-dir",
+                str(tmp_path / "output"),
+                "--smoke",
+                "--limit",
+                "50",
+                "--parameter-grid",
+                "[]",
+            ]
+        )
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--smoke", "--limit", "49"],
+        ["--limit", "50"],
+    ],
+)
+def test_cli_rejects_non_50_smoke_or_inferential_limit(
+    tmp_path: Path,
+    arguments: list[str],
+) -> None:
+    with pytest.raises(ValueError, match="50|smoke"):
+        cluster_module.main(
+            [
+                "--events-csv",
+                str(tmp_path / "events.csv"),
+                "--tracks-root",
+                str(tmp_path / "tracks"),
+                "--output-dir",
+                str(tmp_path / "output"),
+                *arguments,
+            ]
+        )

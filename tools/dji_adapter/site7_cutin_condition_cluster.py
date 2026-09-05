@@ -8,10 +8,12 @@ GMM ``__posterior`` keys additionally contain the complete posterior matrix.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import warnings
 from itertools import combinations
+from pathlib import Path
 from typing import Mapping, Optional, Sequence
 
 import hdbscan
@@ -21,6 +23,19 @@ from sklearn.cluster import KMeans
 from sklearn.exceptions import ConvergenceWarning
 from sklearn.metrics import adjusted_rand_score, silhouette_score
 from sklearn.mixture import GaussianMixture
+
+from tools.dji_adapter import site7_cutin_cluster_features as cluster_features
+from tools.dji_adapter.site7_cutin_cluster_features import (
+    FEATURE_COLUMNS,
+    build_condition_features,
+    select_cluster_events,
+)
+from tools.dji_adapter.site7_cutin_cluster_preprocess import (
+    fit_condition_preprocessor,
+    save_preprocessor,
+    transform_condition_features,
+)
+from tools.dji_adapter.site7_cutin_cluster_report import write_cluster_report
 
 
 DEFAULT_SEED = 20260905
@@ -937,3 +952,334 @@ def fit_baselines(
         rows.append(row)
 
     return pd.DataFrame(rows, columns=_BASELINE_METRIC_COLUMNS), assignments
+
+
+def _write_json(path: Path, payload: Mapping[str, object]) -> None:
+    path.write_text(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _checked_vector(
+    arrays: Mapping[str, np.ndarray],
+    key: str,
+    *,
+    length: int,
+    label: str,
+) -> np.ndarray:
+    if not key or key not in arrays:
+        raise ValueError(f"{label} key is absent from algorithm assignments: {key}")
+    values = np.asarray(arrays[key])
+    if values.shape != (length,):
+        raise ValueError(f"{label} array must contain one value per event")
+    return values
+
+
+def _assemble_event_assignments(
+    event_ids: Sequence[str],
+    hdbscan_metrics: pd.DataFrame,
+    hdbscan_arrays: Mapping[str, np.ndarray],
+    baseline_metrics: pd.DataFrame,
+    baseline_arrays: Mapping[str, np.ndarray],
+    output_dir: Path,
+    *,
+    run_mode: str,
+) -> pd.DataFrame:
+    """Assemble event rows only from keys recorded by Task 3 metrics."""
+    if run_mode not in {"smoke", "full"}:
+        raise ValueError("run_mode must be smoke or full")
+    identifiers = list(event_ids)
+    n_events = len(identifiers)
+    selected_hdbscan = hdbscan_metrics.loc[
+        hdbscan_metrics["is_selected"].astype(bool)
+    ]
+    if len(selected_hdbscan) > 1:
+        raise ValueError("HDBSCAN metrics contain multiple selected configurations")
+    if hdbscan_metrics.empty:
+        raise ValueError("HDBSCAN metrics must contain at least one configuration")
+    if selected_hdbscan.empty:
+        diagnostic = hdbscan_metrics.copy()
+        if "fit_status" in diagnostic.columns and diagnostic["fit_status"].eq("ok").any():
+            diagnostic = diagnostic.loc[diagnostic["fit_status"].eq("ok")]
+        sort_columns = [
+            column
+            for column in ("coverage", "mean_persistence", "grid_order")
+            if column in diagnostic.columns
+        ]
+        if sort_columns:
+            ascending = [column == "grid_order" for column in sort_columns]
+            diagnostic = diagnostic.sort_values(
+                sort_columns,
+                ascending=ascending,
+                na_position="last",
+            )
+        hdbscan_row = diagnostic.iloc[0]
+    else:
+        hdbscan_row = selected_hdbscan.iloc[0]
+    hdbscan_labels = _checked_vector(
+        hdbscan_arrays,
+        str(hdbscan_row["assignment_key"]),
+        length=n_events,
+        label="HDBSCAN labels",
+    ).astype(np.int64, copy=False)
+    hdbscan_probabilities = _checked_vector(
+        hdbscan_arrays,
+        str(hdbscan_row["probability_key"]),
+        length=n_events,
+        label="HDBSCAN probabilities",
+    ).astype(float, copy=False)
+    _validate_probability_array(
+        hdbscan_probabilities,
+        expected_shape=(n_events,),
+        label="selected HDBSCAN probabilities",
+    )
+    if np.any(hdbscan_probabilities[hdbscan_labels == -1] != 0.0):
+        raise ValueError("HDBSCAN noise probabilities must be zero")
+    assignments = pd.DataFrame(
+        {
+            "event_id": identifiers,
+            "hdbscan_cluster": hdbscan_labels,
+            "membership_probability": hdbscan_probabilities,
+            "noise": hdbscan_labels == -1,
+            "hdbscan_configuration_id": str(hdbscan_row["configuration_id"]),
+            "hdbscan_assignment_role": (
+                "smoke_diagnostic_not_final"
+                if run_mode == "smoke"
+                else (
+                    "selected_stable_solution"
+                    if not selected_hdbscan.empty
+                    else "diagnostic_reference_not_selected"
+                )
+            ),
+        }
+    )
+
+    selected_gmm = baseline_metrics.loc[
+        baseline_metrics["algorithm"].eq("gmm")
+        & baseline_metrics["is_selected"].astype(bool)
+    ]
+    if len(selected_gmm) > 1:
+        raise ValueError("baseline metrics contain multiple selected GMM rows")
+    if not selected_gmm.empty:
+        row = selected_gmm.iloc[0]
+        labels = _checked_vector(
+            baseline_arrays,
+            str(row["assignment_key"]),
+            length=n_events,
+            label="selected GMM labels",
+        ).astype(np.int64, copy=False)
+        probabilities = _checked_vector(
+            baseline_arrays,
+            str(row["probability_key"]),
+            length=n_events,
+            label="selected GMM probabilities",
+        ).astype(float, copy=False)
+        _validate_probability_array(
+            probabilities,
+            expected_shape=(n_events,),
+            label="selected GMM probabilities",
+        )
+        posterior_key = str(row["posterior_key"])
+        if not posterior_key or posterior_key not in baseline_arrays:
+            raise ValueError("selected GMM posterior key is absent from assignments")
+        posterior = np.asarray(baseline_arrays[posterior_key], dtype=float)
+        expected_shape = (n_events, int(row["k"]))
+        _validate_probability_array(
+            posterior,
+            expected_shape=expected_shape,
+            label="selected GMM posterior probabilities",
+        )
+        if not np.allclose(posterior.sum(axis=1), 1.0, rtol=1e-7, atol=1e-9):
+            raise ValueError("selected GMM posterior rows must sum to one")
+        assignments["gmm_cluster"] = labels
+        assignments["gmm_membership_probability"] = probabilities
+        np.savez_compressed(
+            output_dir / "gmm_selected_posterior.npz",
+            event_id=np.asarray(identifiers, dtype=str),
+            posterior=posterior,
+            assignment_key=np.asarray([str(row["assignment_key"])], dtype=str),
+            probability_key=np.asarray([str(row["probability_key"])], dtype=str),
+            posterior_key=np.asarray([posterior_key], dtype=str),
+        )
+
+    selected_kmeans = baseline_metrics.loc[
+        baseline_metrics["algorithm"].eq("kmeans")
+        & baseline_metrics["is_selected"].astype(bool)
+    ]
+    for row in selected_kmeans.itertuples(index=False):
+        labels = _checked_vector(
+            baseline_arrays,
+            str(row.assignment_key),
+            length=n_events,
+            label=f"selected K-Means K={int(row.k)} labels",
+        ).astype(np.int64, copy=False)
+        assignments[f"kmeans_k{int(row.k)}_cluster"] = labels
+    if len(assignments) != n_events or not assignments["event_id"].is_unique:
+        raise RuntimeError("assignment assembly did not preserve one row per event")
+    return assignments
+
+
+def _bootstrap_artifact(metrics: pd.DataFrame) -> pd.DataFrame:
+    leading = [
+        column
+        for column in (
+            "configuration_id",
+            "min_cluster_size",
+            "min_samples",
+            "eligible",
+            "stable_eligible",
+            "selection_status",
+            "is_selected",
+        )
+        if column in metrics.columns
+    ]
+    bootstrap = [
+        column for column in metrics.columns if column.startswith("bootstrap_")
+    ]
+    return metrics.loc[:, [*leading, *bootstrap]].copy()
+
+
+def _log_stage(stage: str, **details: object) -> None:
+    print(
+        json.dumps({"stage": stage, **details}, ensure_ascii=False, sort_keys=True),
+        flush=True,
+    )
+
+
+def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run the site7 pre-T1 condition-clustering Pilot end to end"
+    )
+    parser.add_argument("--events-csv", type=Path, required=True)
+    parser.add_argument("--tracks-root", type=Path, required=True)
+    parser.add_argument("--audit-csv", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--smoke", action="store_true")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _parse_args(argv)
+    if args.smoke and args.limit != 50:
+        raise ValueError("--smoke requires --limit 50")
+    if not args.smoke and args.limit is not None:
+        raise ValueError("--limit is allowed only with --smoke")
+    if not args.events_csv.is_file():
+        raise FileNotFoundError(f"events CSV does not exist: {args.events_csv}")
+    if not args.tracks_root.is_dir():
+        raise FileNotFoundError(f"tracks root does not exist: {args.tracks_root}")
+    if args.audit_csv is not None and not args.audit_csv.is_file():
+        raise FileNotFoundError(f"audit CSV does not exist: {args.audit_csv}")
+
+    run_mode = "smoke" if args.smoke else "full"
+    _log_stage("read_events", run_mode=run_mode, path=str(args.events_csv))
+    all_events = pd.read_csv(args.events_csv, low_memory=False)
+    events = select_cluster_events(all_events).reset_index(drop=True)
+    if args.smoke:
+        events = events.head(50).copy()
+        if len(events) != 50:
+            raise ValueError("smoke input must contain at least 50 selected events")
+    _log_stage("build_features", events=len(events), features=len(FEATURE_COLUMNS))
+    raw_features, feature_audit = build_condition_features(events, args.tracks_root)
+    observation_status = cluster_features._build_observation_status(events)
+    preprocessing_frame = raw_features.merge(
+        observation_status,
+        on="event_id",
+        how="inner",
+        validate="one_to_one",
+        sort=False,
+    )
+    state = fit_condition_preprocessor(preprocessing_frame)
+    scaled_matrix = transform_condition_features(preprocessing_frame, state)
+
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    raw_features.to_csv(args.output_dir / "feature_matrix_raw.csv", index=False)
+    observation_status.to_csv(
+        args.output_dir / "feature_observation_status.csv", index=False
+    )
+    _write_json(args.output_dir / "condition_features_audit.json", feature_audit)
+    save_preprocessor(state, args.output_dir / "preprocessor.json")
+
+    event_ids = raw_features["event_id"].astype(str).tolist()
+    _log_stage("scan_hdbscan", configurations=len(HDBSCAN_PARAMETER_GRID))
+    hdbscan_metrics, hdbscan_arrays = scan_hdbscan(
+        scaled_matrix,
+        event_ids,
+        seed=DEFAULT_SEED,
+    )
+    selected_hdbscan = hdbscan_metrics.loc[
+        hdbscan_metrics["is_selected"].astype(bool)
+    ]
+    selected_hdbscan_k = (
+        int(selected_hdbscan.iloc[0]["n_clusters"])
+        if len(selected_hdbscan) == 1
+        else None
+    )
+    if len(selected_hdbscan) > 1:
+        raise ValueError("HDBSCAN scan returned multiple selected configurations")
+    _log_stage(
+        "fit_baselines",
+        selected_hdbscan_k=selected_hdbscan_k,
+        candidate_k=list(range(2, min(12, len(events) - 1) + 1)),
+    )
+    candidate_k = list(range(2, min(12, len(events) - 1) + 1))
+    baseline_metrics, baseline_arrays = fit_baselines(
+        scaled_matrix,
+        candidate_k,
+        seed=DEFAULT_SEED,
+        selected_hdbscan_k=selected_hdbscan_k,
+    )
+    assignments = _assemble_event_assignments(
+        event_ids,
+        hdbscan_metrics,
+        hdbscan_arrays,
+        baseline_metrics,
+        baseline_arrays,
+        args.output_dir,
+        run_mode=run_mode,
+    )
+    hdbscan_metrics.to_csv(args.output_dir / "hdbscan_grid.csv", index=False)
+    _bootstrap_artifact(hdbscan_metrics).to_csv(
+        args.output_dir / "bootstrap_stability.csv", index=False
+    )
+    baseline_metrics.to_csv(args.output_dir / "baselines.csv", index=False)
+    assignments.to_csv(args.output_dir / "assignments.csv", index=False)
+
+    audit_events = (
+        pd.read_csv(args.audit_csv, low_memory=False)
+        if args.audit_csv is not None
+        else None
+    )
+    _log_stage("write_report", output_dir=str(args.output_dir))
+    summary = write_cluster_report(
+        args.output_dir,
+        events=events,
+        raw_features=raw_features,
+        scaled_matrix=scaled_matrix,
+        assignments=assignments,
+        hdbscan_metrics=hdbscan_metrics,
+        baselines=baseline_metrics,
+        preprocessor=state.to_dict(),
+        audit_events=audit_events,
+        run_mode=run_mode,
+    )
+    _log_stage(
+        "complete",
+        events=len(events),
+        noise_count=summary["noise_count"],
+        selection_status=summary["selection_status"],
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

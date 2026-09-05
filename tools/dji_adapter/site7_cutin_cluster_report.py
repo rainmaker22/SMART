@@ -129,6 +129,30 @@ REQUIRED_PLOT_FILES: tuple[str, ...] = (
     "condition_profile_heatmap.png",
     "outcome_distributions.png",
 )
+FROZEN_HDBSCAN_GRID: tuple[tuple[int, int], ...] = tuple(
+    (min_cluster_size, min_samples)
+    for min_cluster_size in (50, 100, 200, 400)
+    for min_samples in (10, 20, 50)
+)
+BASELINE_COLUMNS: tuple[str, ...] = (
+    "algorithm",
+    "k",
+    "assignment_key",
+    "probability_key",
+    "posterior_key",
+    "seed",
+    "n_events",
+    "n_clusters",
+    "bic",
+    "inertia",
+    "silhouette",
+    "cluster_sizes",
+    "fit_status",
+    "error_message",
+    "selection_basis",
+    "is_selected",
+    "can_replace_hdbscan",
+)
 
 
 def audit_feature_names(feature_columns: Sequence[str]) -> dict[str, object]:
@@ -915,6 +939,529 @@ def _verify_html_resources(output_dir: Path) -> None:
             raise ValueError(f"HTML references a missing local resource: {reference}")
 
 
+def _require_columns(
+    frame: pd.DataFrame,
+    required: Sequence[str],
+    artifact: str,
+) -> None:
+    missing = sorted(set(required) - set(frame.columns))
+    if missing:
+        raise ValueError(f"{artifact} missing required columns: {missing}")
+
+
+def _boolean_series(
+    frame: pd.DataFrame,
+    column: str,
+    artifact: str,
+) -> pd.Series:
+    def normalize(value: object) -> bool | None:
+        if isinstance(value, (bool, np.bool_)):
+            return bool(value)
+        if isinstance(value, (int, np.integer)) and int(value) in {0, 1}:
+            return bool(value)
+        if isinstance(value, (float, np.floating)) and float(value) in {0.0, 1.0}:
+            return bool(value)
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            if lowered in {"true", "1"}:
+                return True
+            if lowered in {"false", "0"}:
+                return False
+        return None
+
+    normalized = frame[column].map(normalize)
+    if normalized.isna().any():
+        raise ValueError(f"{artifact} {column} must contain booleans")
+    return normalized.astype(bool)
+
+
+def _integer_series(
+    frame: pd.DataFrame,
+    column: str,
+    artifact: str,
+) -> pd.Series:
+    values = pd.to_numeric(frame[column], errors="coerce").to_numpy(dtype=float)
+    if not np.isfinite(values).all() or not np.equal(values, np.floor(values)).all():
+        raise ValueError(f"{artifact} {column} must contain finite integers")
+    return pd.Series(values.astype(np.int64), index=frame.index)
+
+
+def _verify_hdbscan_grid(
+    grid: pd.DataFrame,
+    *,
+    expected_rows: int,
+) -> dict[str, pd.Series]:
+    required = (
+        "grid_order",
+        "configuration_id",
+        "assignment_key",
+        "probability_key",
+        "min_cluster_size",
+        "min_samples",
+        "n_events",
+        "n_clusters",
+        "n_noise",
+        "noise_fraction",
+        "coverage",
+        "smallest_cluster",
+        "largest_cluster",
+        "fit_status",
+        "eligible",
+        "bootstrap_repeats",
+        "bootstrap_mean_ari",
+        "bootstrap_is_valid",
+        "bootstrap_status",
+        "stable_eligible",
+        "selection_status",
+        "is_selected",
+    )
+    _require_columns(grid, required, "hdbscan grid")
+    if len(grid) != len(FROZEN_HDBSCAN_GRID):
+        raise ValueError("hdbscan grid must contain exactly 12 frozen configurations")
+    order = _integer_series(grid, "grid_order", "hdbscan grid")
+    min_cluster_size = _integer_series(
+        grid, "min_cluster_size", "hdbscan grid"
+    )
+    min_samples = _integer_series(grid, "min_samples", "hdbscan grid")
+    pairs = list(zip(min_cluster_size.tolist(), min_samples.tolist()))
+    if order.tolist() != list(range(len(FROZEN_HDBSCAN_GRID))) or pairs != list(
+        FROZEN_HDBSCAN_GRID
+    ):
+        raise ValueError("hdbscan grid does not match the ordered 12 frozen configurations")
+    expected_ids = [f"hdbscan_mcs{mcs}_ms{ms}" for mcs, ms in pairs]
+    configuration_ids = grid["configuration_id"].astype(str).tolist()
+    if configuration_ids != expected_ids or not grid["configuration_id"].is_unique:
+        raise ValueError("hdbscan grid configuration IDs do not match the frozen grid")
+    if grid["assignment_key"].astype(str).tolist() != expected_ids:
+        raise ValueError("hdbscan grid assignment keys do not match configuration IDs")
+    if grid["probability_key"].astype(str).tolist() != [
+        f"{configuration_id}__probability" for configuration_id in expected_ids
+    ]:
+        raise ValueError("hdbscan grid probability keys do not match configuration IDs")
+
+    n_events = _integer_series(grid, "n_events", "hdbscan grid")
+    n_clusters = _integer_series(grid, "n_clusters", "hdbscan grid")
+    n_noise = _integer_series(grid, "n_noise", "hdbscan grid")
+    smallest = _integer_series(grid, "smallest_cluster", "hdbscan grid")
+    largest = _integer_series(grid, "largest_cluster", "hdbscan grid")
+    if not n_events.eq(expected_rows).all():
+        raise ValueError("hdbscan grid event count does not match artifacts")
+    if (
+        n_clusters.lt(0).any()
+        or n_clusters.gt(expected_rows).any()
+        or n_noise.lt(0).any()
+        or n_noise.gt(expected_rows).any()
+        or smallest.lt(0).any()
+        or largest.lt(smallest).any()
+    ):
+        raise ValueError("hdbscan grid contains invalid cluster counts")
+    coverage = pd.to_numeric(grid["coverage"], errors="coerce").to_numpy(float)
+    noise_fraction = pd.to_numeric(
+        grid["noise_fraction"], errors="coerce"
+    ).to_numpy(float)
+    expected_noise_fraction = n_noise.to_numpy(float) / float(expected_rows)
+    if (
+        not np.isfinite(coverage).all()
+        or not np.isfinite(noise_fraction).all()
+        or not np.allclose(coverage, 1.0 - expected_noise_fraction, atol=1e-12)
+        or not np.allclose(noise_fraction, expected_noise_fraction, atol=1e-12)
+    ):
+        raise ValueError("hdbscan grid coverage and noise counts are inconsistent")
+
+    eligible = _boolean_series(grid, "eligible", "hdbscan grid")
+    bootstrap_valid = _boolean_series(
+        grid, "bootstrap_is_valid", "hdbscan grid"
+    )
+    stable_eligible = _boolean_series(grid, "stable_eligible", "hdbscan grid")
+    selected = _boolean_series(grid, "is_selected", "hdbscan grid")
+    expected_eligible = (
+        grid["fit_status"].astype(str).eq("ok")
+        & n_clusters.between(2, 12, inclusive="both")
+        & pd.Series(coverage, index=grid.index).ge(0.70)
+        & smallest.ge(50)
+    )
+    if not eligible.eq(expected_eligible).all():
+        raise ValueError("hdbscan grid eligible gate is internally inconsistent")
+    bootstrap_status = grid["bootstrap_status"].astype(str)
+    allowed_bootstrap_status = {
+        "not_evaluated",
+        "valid",
+        "invalid_refit",
+        "invalid_pairwise_overlap",
+    }
+    if not set(bootstrap_status).issubset(allowed_bootstrap_status):
+        raise ValueError("hdbscan grid contains an illegal bootstrap status")
+    expected_stable = eligible & bootstrap_valid & bootstrap_status.eq("valid")
+    if not stable_eligible.eq(expected_stable).all():
+        raise ValueError("hdbscan grid stable eligibility is internally inconsistent")
+    not_evaluated = bootstrap_status.eq("not_evaluated")
+    bootstrap_repeats = _integer_series(
+        grid, "bootstrap_repeats", "hdbscan grid"
+    )
+    if (
+        (not_evaluated & (bootstrap_valid | stable_eligible)).any()
+        or (not_evaluated & bootstrap_repeats.ne(0)).any()
+        or ((~not_evaluated) & ~eligible).any()
+        or ((~not_evaluated) & bootstrap_repeats.ne(5)).any()
+    ):
+        raise ValueError("hdbscan grid bootstrap state is internally inconsistent")
+
+    statuses = set(grid["selection_status"].astype(str))
+    if selected.sum() == 1:
+        if statuses != {"selected_stable_solution"}:
+            raise ValueError("selected hdbscan grid has inconsistent selection status")
+        selected_index = selected[selected].index[0]
+        if not stable_eligible.loc[selected_index]:
+            raise ValueError("selected hdbscan configuration lacks valid bootstrap")
+    elif selected.sum() == 0:
+        if statuses != {"no_stable_discrete_solution"} or stable_eligible.any():
+            raise ValueError("unselected hdbscan grid has inconsistent selection status")
+    else:
+        raise ValueError("hdbscan grid must contain at most one selected configuration")
+    return {
+        "eligible": eligible,
+        "bootstrap_valid": bootstrap_valid,
+        "stable_eligible": stable_eligible,
+        "selected": selected,
+        "n_clusters": n_clusters,
+        "n_noise": n_noise,
+        "smallest": smallest,
+        "largest": largest,
+    }
+
+
+def _verify_bootstrap_artifact(
+    bootstrap: pd.DataFrame,
+    grid: pd.DataFrame,
+) -> None:
+    leading = (
+        "configuration_id",
+        "min_cluster_size",
+        "min_samples",
+        "eligible",
+        "stable_eligible",
+        "selection_status",
+        "is_selected",
+    )
+    grid_bootstrap_columns = [
+        column for column in grid.columns if column.startswith("bootstrap_")
+    ]
+    _require_columns(
+        bootstrap,
+        (*leading, *grid_bootstrap_columns),
+        "bootstrap stability",
+    )
+    if len(bootstrap) != len(grid) or not bootstrap["configuration_id"].is_unique:
+        raise ValueError("bootstrap configuration rows must match hdbscan grid")
+    if set(bootstrap["configuration_id"].astype(str)) != set(
+        grid["configuration_id"].astype(str)
+    ):
+        raise ValueError("bootstrap configuration IDs do not match hdbscan grid")
+    left = grid.set_index("configuration_id")
+    right = bootstrap.set_index("configuration_id").loc[left.index]
+    boolean_columns = {"eligible", "stable_eligible", "is_selected"}
+    string_columns = {"selection_status", "bootstrap_status"}
+    for column in (*leading[1:], *grid_bootstrap_columns):
+        if column in boolean_columns:
+            left_values = _boolean_series(
+                left.reset_index(), column, "hdbscan grid"
+            ).to_numpy()
+            right_values = _boolean_series(
+                right.reset_index(), column, "bootstrap stability"
+            ).to_numpy()
+            equal = np.array_equal(left_values, right_values)
+        elif column in string_columns:
+            equal = left[column].fillna("").astype(str).equals(
+                right[column].fillna("").astype(str)
+            )
+        else:
+            left_values = pd.to_numeric(left[column], errors="coerce").to_numpy(float)
+            right_values = pd.to_numeric(right[column], errors="coerce").to_numpy(float)
+            equal = np.allclose(
+                left_values,
+                right_values,
+                rtol=1e-12,
+                atol=1e-12,
+                equal_nan=True,
+            )
+        if not equal:
+            raise ValueError(
+                f"bootstrap stability {column} does not match hdbscan grid"
+            )
+
+
+def _verify_profiles(
+    condition: pd.DataFrame,
+    outcome: pd.DataFrame,
+    assignments: pd.DataFrame,
+) -> None:
+    if condition.columns.tolist() != list(PROFILE_COLUMNS):
+        raise ValueError("condition profiles schema does not match the contract")
+    if outcome.columns.tolist() != list(OUTCOME_PROFILE_COLUMNS):
+        raise ValueError("outcome profiles schema does not match the contract")
+    assignment_clusters = _integer_series(
+        assignments, "hdbscan_cluster", "assignments"
+    )
+    expected_counts = assignment_clusters.value_counts().sort_index().to_dict()
+    expected_clusters = set(expected_counts)
+    for profile, value_column, expected_values, label in (
+        (condition, "feature", set(FEATURE_COLUMNS), "condition"),
+        (outcome, "outcome", set(OUTCOME_COLUMNS), "outcome"),
+    ):
+        clusters = _integer_series(profile, "cluster", f"{label} profiles")
+        if set(clusters) != expected_clusters:
+            raise ValueError(f"{label} profile cluster set does not match assignments")
+        if profile.duplicated(["cluster", value_column]).any():
+            raise ValueError(f"{label} profiles contain duplicate rows")
+        grouped_values = profile.assign(_cluster=clusters).groupby("_cluster")
+        if any(set(group[value_column].astype(str)) != expected_values for _, group in grouped_values):
+            expected_count = len(expected_values)
+            descriptor = "20 frozen features" if label == "condition" else "30 frozen outcomes"
+            raise ValueError(f"{label} profiles must contain exactly {descriptor} per cluster")
+        n_values = _integer_series(profile, "n", f"{label} profiles")
+        finite_n = _integer_series(profile, "finite_n", f"{label} profiles")
+        expected_n = clusters.map(expected_counts).astype(np.int64)
+        if not n_values.eq(expected_n).all():
+            raise ValueError(f"{label} profile cluster counts do not match assignments")
+        if finite_n.lt(0).any() or finite_n.gt(n_values).any():
+            raise ValueError(f"{label} profile finite counts are invalid")
+
+
+def _verify_baselines(
+    baselines: pd.DataFrame,
+    assignments: pd.DataFrame,
+    summary: Mapping[str, object],
+    output_dir: Path,
+    *,
+    expected_rows: int,
+) -> None:
+    _require_columns(baselines, BASELINE_COLUMNS, "baselines")
+    if baselines.empty:
+        raise ValueError("baselines must contain at least one metric row")
+    algorithms = baselines["algorithm"].astype(str)
+    if not set(algorithms).issubset({"gmm", "kmeans"}):
+        raise ValueError("baselines contain an unsupported algorithm")
+    if baselines.duplicated(["algorithm", "k"]).any():
+        raise ValueError("baselines contain duplicate algorithm/K rows")
+    n_events = _integer_series(baselines, "n_events", "baselines")
+    if not n_events.eq(expected_rows).all():
+        raise ValueError("baseline event count does not match artifacts")
+    k = _integer_series(baselines, "k", "baselines")
+    n_clusters = _integer_series(baselines, "n_clusters", "baselines")
+    if k.lt(2).any() or k.gt(12).any() or n_clusters.lt(0).any() or n_clusters.gt(k).any():
+        raise ValueError("baselines contain invalid K or cluster counts")
+    selected = _boolean_series(baselines, "is_selected", "baselines")
+    can_replace = _boolean_series(baselines, "can_replace_hdbscan", "baselines")
+    if can_replace.any():
+        raise ValueError("baselines must not replace the HDBSCAN primary status")
+    if (selected & ~baselines["fit_status"].astype(str).eq("ok")).any():
+        raise ValueError("selected baseline rows must have fit_status=ok")
+    if any(selected[algorithms.eq(name)].sum() > 1 for name in ("gmm", "kmeans")):
+        raise ValueError("baselines contain multiple selected rows for one algorithm")
+
+    summary_rows = summary.get("baseline_metrics")
+    if not isinstance(summary_rows, list) or len(summary_rows) != len(baselines):
+        raise ValueError("summary baseline metrics do not match baselines.csv")
+    summary_keys = {
+        (str(row.get("algorithm")), int(row.get("k", -1)))
+        for row in summary_rows
+        if isinstance(row, Mapping)
+    }
+    artifact_keys = set(zip(algorithms, k))
+    if summary_keys != artifact_keys:
+        raise ValueError("summary baseline metrics do not match baselines.csv")
+    for row in summary_rows:
+        key = (str(row["algorithm"]), int(row["k"]))
+        artifact_row = baselines.loc[
+            algorithms.eq(key[0]) & k.eq(key[1])
+        ].iloc[0]
+        if (
+            str(row.get("assignment_key")) != str(artifact_row["assignment_key"])
+            or bool(row.get("is_selected"))
+            != bool(selected.loc[artifact_row.name])
+            or bool(row.get("can_replace_hdbscan"))
+            != bool(can_replace.loc[artifact_row.name])
+        ):
+            raise ValueError("summary baseline metrics do not match baselines.csv")
+
+    selected_gmm = baselines.loc[algorithms.eq("gmm") & selected]
+    if not selected_gmm.empty:
+        row = selected_gmm.iloc[0]
+        required_assignment_columns = {"gmm_cluster", "gmm_membership_probability"}
+        if not required_assignment_columns.issubset(assignments.columns):
+            raise ValueError("selected GMM label/probability artifacts are missing")
+        posterior_path = output_dir / "gmm_selected_posterior.npz"
+        if not posterior_path.is_file():
+            raise ValueError("selected GMM posterior artifact is missing")
+        with np.load(posterior_path, allow_pickle=False) as posterior_artifact:
+            required_npz = {
+                "event_id",
+                "posterior",
+                "assignment_key",
+                "probability_key",
+                "posterior_key",
+            }
+            if not required_npz.issubset(posterior_artifact.files):
+                raise ValueError("selected GMM posterior artifact schema is incomplete")
+            posterior = np.asarray(posterior_artifact["posterior"], dtype=float)
+            if posterior.shape != (expected_rows, int(row["k"])):
+                raise ValueError("selected GMM posterior shape does not match baselines")
+            if (
+                not np.isfinite(posterior).all()
+                or np.any((posterior < 0.0) | (posterior > 1.0))
+                or not np.allclose(posterior.sum(axis=1), 1.0, atol=1e-9)
+            ):
+                raise ValueError("selected GMM posterior probabilities are invalid")
+            if np.asarray(posterior_artifact["event_id"], dtype=str).tolist() != assignments[
+                "event_id"
+            ].astype(str).tolist():
+                raise ValueError("selected GMM posterior event IDs do not match assignments")
+            for artifact_key, metric_column in (
+                ("assignment_key", "assignment_key"),
+                ("probability_key", "probability_key"),
+                ("posterior_key", "posterior_key"),
+            ):
+                values = np.asarray(posterior_artifact[artifact_key], dtype=str)
+                if values.shape != (1,) or values[0] != str(row[metric_column]):
+                    raise ValueError("selected GMM posterior provenance does not match baselines")
+        gmm_labels = _integer_series(assignments, "gmm_cluster", "assignments")
+        gmm_probability = pd.to_numeric(
+            assignments["gmm_membership_probability"], errors="coerce"
+        ).to_numpy(float)
+        if (
+            not np.array_equal(gmm_labels.to_numpy(), posterior.argmax(axis=1))
+            or not np.allclose(gmm_probability, posterior.max(axis=1), atol=1e-12)
+        ):
+            raise ValueError("selected GMM label/probability artifacts are inconsistent")
+
+    selected_kmeans = baselines.loc[algorithms.eq("kmeans") & selected]
+    if not selected_kmeans.empty:
+        row = selected_kmeans.iloc[0]
+        assignment_column = f"{row['assignment_key']}_cluster"
+        if assignment_column not in assignments.columns:
+            raise ValueError("selected K-Means label artifact is missing")
+        labels = _integer_series(assignments, assignment_column, "assignments")
+        if labels.lt(0).any() or labels.ge(int(row["k"])).any():
+            raise ValueError("selected K-Means labels are outside the selected K")
+
+
+def _verify_selection_provenance(
+    summary: Mapping[str, object],
+    grid: pd.DataFrame,
+    grid_state: Mapping[str, pd.Series],
+    assignments: pd.DataFrame,
+    *,
+    expected_mode: str,
+) -> None:
+    configuration_values = assignments["hdbscan_configuration_id"].astype(str)
+    role_values = assignments["hdbscan_assignment_role"].astype(str)
+    if configuration_values.nunique() != 1 or role_values.nunique() != 1:
+        raise ValueError("assignment provenance must be constant")
+    configuration_id = configuration_values.iloc[0]
+    role = role_values.iloc[0]
+    matching = grid.loc[grid["configuration_id"].astype(str).eq(configuration_id)]
+    if len(matching) != 1:
+        raise ValueError("assignment provenance configuration does not exist in grid")
+    provenance = summary.get("assignment_provenance")
+    expected_provenance = {"configuration_id": configuration_id, "role": role}
+    if provenance != expected_provenance:
+        raise ValueError("summary assignment provenance does not match assignments")
+    if "selected_hdbscan" not in summary:
+        raise ValueError("summary must contain selected_hdbscan")
+    selected_summary = summary.get("selected_hdbscan")
+    selected_grid = grid.loc[grid_state["selected"]]
+    status = summary.get("selection_status")
+
+    if expected_mode == "smoke":
+        if (
+            status != "non_inferential_smoke"
+            or summary.get("non_inferential") is not True
+            or selected_summary is not None
+        ):
+            raise ValueError("smoke summary selected_hdbscan must be null and non-inferential")
+        if not selected_grid.empty:
+            raise ValueError("smoke grid cannot contain a final selected configuration")
+        if role != "smoke_diagnostic_not_final":
+            raise ValueError("smoke assignment provenance role is invalid")
+    elif status == "selected_stable_solution":
+        if not isinstance(selected_summary, Mapping):
+            raise ValueError("selected summary must contain selected_hdbscan metrics")
+        if len(selected_grid) != 1:
+            raise ValueError("selected summary must match one selected grid row")
+        row = selected_grid.iloc[0]
+        if role != "selected_stable_solution" or configuration_id != str(
+            row["configuration_id"]
+        ):
+            raise ValueError("selected assignment provenance does not match grid winner")
+        if str(selected_summary.get("configuration_id")) != configuration_id:
+            raise ValueError("selected_hdbscan does not match grid winner")
+        for column in (
+            "assignment_key",
+            "probability_key",
+            "selection_status",
+            "bootstrap_status",
+        ):
+            if str(selected_summary.get(column)) != str(row[column]):
+                raise ValueError("selected_hdbscan metrics do not match grid winner")
+        for column in ("eligible", "stable_eligible", "bootstrap_is_valid", "is_selected"):
+            if bool(selected_summary.get(column)) is not bool(
+                grid_state[
+                    {
+                        "eligible": "eligible",
+                        "stable_eligible": "stable_eligible",
+                        "bootstrap_is_valid": "bootstrap_valid",
+                        "is_selected": "selected",
+                    }[column]
+                ].loc[row.name]
+            ):
+                raise ValueError("selected_hdbscan gates do not match grid winner")
+    elif status == "no_stable_discrete_solution":
+        if selected_summary is not None:
+            raise ValueError("no-solution summary selected_hdbscan must be null")
+        if not selected_grid.empty:
+            raise ValueError("no-solution grid cannot contain a selected configuration")
+        if role != "diagnostic_reference_not_selected":
+            raise ValueError("no-solution assignment provenance role is invalid")
+        if bool(grid_state["selected"].loc[matching.index[0]]):
+            raise ValueError("diagnostic assignment must not use a selected configuration")
+    else:
+        raise ValueError("summary contains an illegal selection status")
+
+    row = matching.iloc[0]
+    labels = _integer_series(assignments, "hdbscan_cluster", "assignments")
+    noise_count = int(labels.eq(-1).sum())
+    non_noise_sizes = labels.loc[labels.ne(-1)].value_counts()
+    cluster_count = int(len(non_noise_sizes))
+    smallest = int(non_noise_sizes.min()) if cluster_count else 0
+    largest = int(non_noise_sizes.max()) if cluster_count else 0
+    if (
+        int(row["n_noise"]) != noise_count
+        or int(row["n_clusters"]) != cluster_count
+        or int(row["smallest_cluster"]) != smallest
+        or int(row["largest_cluster"]) != largest
+        or not math.isclose(
+            float(row["coverage"]),
+            1.0 - noise_count / len(assignments),
+            abs_tol=1e-12,
+        )
+    ):
+        raise ValueError("assignment provenance counts do not match its grid configuration")
+
+    rejected = summary.get("rejected_hdbscan_configs")
+    if not isinstance(rejected, list):
+        raise ValueError("summary rejected HDBSCAN configurations are missing")
+    rejected_ids = {
+        str(row.get("configuration_id"))
+        for row in rejected
+        if isinstance(row, Mapping)
+    }
+    expected_rejected = set(grid["configuration_id"].astype(str))
+    if expected_mode == "full" and len(selected_grid) == 1:
+        expected_rejected.remove(str(selected_grid.iloc[0]["configuration_id"]))
+    if rejected_ids != expected_rejected or len(rejected) != len(expected_rejected):
+        raise ValueError("summary rejected HDBSCAN configurations do not match grid")
+
+
 def verify_report_output(
     output_dir: Path,
     *,
@@ -925,6 +1472,9 @@ def verify_report_output(
     destination = Path(output_dir)
     _require_report_files(destination)
     raw = pd.read_csv(destination / "feature_matrix_raw.csv", low_memory=False)
+    observation_status = pd.read_csv(
+        destination / "feature_observation_status.csv", low_memory=False
+    )
     assignments = pd.read_csv(destination / "assignments.csv", low_memory=False)
     if len(raw) != expected_rows or raw["event_id"].nunique() != expected_rows:
         raise ValueError(f"feature matrix must contain exactly {expected_rows} unique rows")
@@ -934,11 +1484,20 @@ def verify_report_output(
         raise ValueError(f"assignments must contain exactly {expected_rows} unique rows")
     if set(raw["event_id"]) != set(assignments["event_id"]):
         raise ValueError("feature matrix and assignments event ID set must match")
+    if (
+        "event_id" not in observation_status
+        or len(observation_status) != expected_rows
+        or observation_status["event_id"].nunique() != expected_rows
+        or set(observation_status["event_id"]) != set(raw["event_id"])
+    ):
+        raise ValueError("feature observation status event ID set must match artifacts")
     required_assignment_columns = {
         "event_id",
         "hdbscan_cluster",
         "membership_probability",
         "noise",
+        "hdbscan_configuration_id",
+        "hdbscan_assignment_role",
     }
     missing_assignment_columns = sorted(
         required_assignment_columns - set(assignments.columns)
@@ -961,8 +1520,12 @@ def verify_report_output(
             raise ValueError("noise must contain booleans")
         noise = normalized
     clusters = pd.to_numeric(assignments["hdbscan_cluster"], errors="raise")
+    if not np.equal(clusters, np.floor(clusters)).all():
+        raise ValueError("hdbscan_cluster must contain integer labels")
     if not noise.eq(clusters.eq(-1)).all():
         raise ValueError("noise must equal hdbscan_cluster == -1")
+    if np.any(probabilities[noise.to_numpy()] != 0.0):
+        raise ValueError("noise membership probabilities must be zero")
 
     summary = json.loads((destination / "summary.json").read_text(encoding="utf-8"))
     if summary.get("run_mode") != expected_mode:
@@ -973,6 +1536,8 @@ def verify_report_output(
     }
     if expected_mode not in legal_status or summary.get("selection_status") not in legal_status[expected_mode]:
         raise ValueError("summary contains an illegal selection status")
+    if int(summary.get("feature_count", -1)) != len(FEATURE_COLUMNS):
+        raise ValueError("summary feature count does not match the frozen contract")
     if summary.get("feature_columns") != list(FEATURE_COLUMNS):
         raise ValueError("summary feature columns do not match the frozen contract")
     leakage = summary.get("leakage_audit", {})
@@ -991,6 +1556,40 @@ def verify_report_output(
     )
     if preprocessor.get("feature_columns") != list(FEATURE_COLUMNS):
         raise ValueError("preprocessor feature columns do not match the frozen contract")
+    grid = pd.read_csv(destination / "hdbscan_grid.csv", low_memory=False)
+    grid_state = _verify_hdbscan_grid(grid, expected_rows=expected_rows)
+    bootstrap = pd.read_csv(
+        destination / "bootstrap_stability.csv", low_memory=False
+    )
+    _verify_bootstrap_artifact(bootstrap, grid)
+    _verify_selection_provenance(
+        summary,
+        grid,
+        grid_state,
+        assignments,
+        expected_mode=expected_mode,
+    )
+    condition_profiles = pd.read_csv(
+        destination / "condition_profiles.csv", low_memory=False
+    )
+    outcome_profiles = pd.read_csv(
+        destination / "outcome_profiles.csv", low_memory=False
+    )
+    _verify_profiles(condition_profiles, outcome_profiles, assignments)
+    if summary.get("available_outcome_columns") != list(OUTCOME_COLUMNS):
+        raise ValueError("summary available outcomes do not match 30 frozen outcomes")
+    if summary.get("missing_outcome_columns") != []:
+        raise ValueError("summary must not omit outcomes represented in profiles")
+    if summary.get("outcome_columns_used_for_clustering") is not False:
+        raise ValueError("summary must keep outcomes out of clustering features")
+    baselines = pd.read_csv(destination / "baselines.csv", low_memory=False)
+    _verify_baselines(
+        baselines,
+        assignments,
+        summary,
+        destination,
+        expected_rows=expected_rows,
+    )
     _verify_html_resources(destination)
     return {
         "status": "pass",
@@ -1010,7 +1609,12 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    result = verify_report_output(args.verify)
+    summary = json.loads((args.verify / "summary.json").read_text(encoding="utf-8"))
+    result = verify_report_output(
+        args.verify,
+        expected_rows=int(summary.get("event_count", -1)),
+        expected_mode=str(summary.get("run_mode", "")),
+    )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 

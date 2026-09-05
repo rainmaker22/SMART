@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from tools.dji_adapter import site7_cutin_cluster_report as report_module
 from tools.dji_adapter.site7_cutin_cluster_features import FEATURE_COLUMNS
 from tools.dji_adapter.site7_cutin_cluster_report import (
     OUTCOME_COLUMNS,
@@ -478,17 +479,194 @@ def test_verify_rejects_tampered_profiles(
         verify_report_output(tmp_path, expected_rows=4, expected_mode="smoke")
 
 
-def test_cli_verifier_infers_smoke_mode_and_count(
+def test_cli_verifier_rejects_nonproduction_smoke_size(
     tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
 ) -> None:
     _write_valid_verifier_bundle(tmp_path)
 
-    assert main(["--verify", str(tmp_path)]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["status"] == "pass"
-    assert result["run_mode"] == "smoke"
-    assert result["event_count"] == 4
+    with pytest.raises(ValueError, match="32704"):
+        main(["--verify", str(tmp_path)])
+    with pytest.raises(ValueError, match="50"):
+        main(["--verify", str(tmp_path), "--verify-mode", "smoke"])
+
+
+def _dual_k_baseline_fixture(
+    output_dir: Path,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, object]]:
+    event_ids = [f"baseline-{index}" for index in range(6)]
+    gmm_labels = np.array([0, 1, 2, 0, 1, 2])
+    posterior = np.full((6, 3), 0.1)
+    posterior[np.arange(6), gmm_labels] = 0.8
+    assignments = pd.DataFrame(
+        {
+            "event_id": event_ids,
+            "gmm_cluster": gmm_labels,
+            "gmm_membership_probability": posterior.max(axis=1),
+            "kmeans_k2_cluster": [0, 1, 0, 1, 0, 1],
+            "kmeans_k3_cluster": [0, 1, 2, 0, 1, 2],
+        }
+    )
+    baselines = pd.DataFrame(
+        [
+            {
+                "algorithm": "gmm",
+                "k": 3,
+                "assignment_key": "gmm_k3",
+                "probability_key": "gmm_k3__probability",
+                "posterior_key": "gmm_k3__posterior",
+                "seed": 20260905,
+                "n_events": 6,
+                "n_clusters": 3,
+                "bic": 10.0,
+                "inertia": np.nan,
+                "silhouette": 0.2,
+                "cluster_sizes": '{"0":2,"1":2,"2":2}',
+                "fit_status": "ok",
+                "error_message": "",
+                "selection_basis": "lowest_bic",
+                "is_selected": True,
+                "can_replace_hdbscan": False,
+            },
+            {
+                "algorithm": "kmeans",
+                "k": 3,
+                "assignment_key": "kmeans_k3",
+                "probability_key": "",
+                "posterior_key": "",
+                "seed": 20260905,
+                "n_events": 6,
+                "n_clusters": 3,
+                "bic": np.nan,
+                "inertia": 8.0,
+                "silhouette": 0.3,
+                "cluster_sizes": '{"0":2,"1":2,"2":2}',
+                "fit_status": "ok",
+                "error_message": "",
+                "selection_basis": "gmm_bic_selected_k",
+                "is_selected": True,
+                "can_replace_hdbscan": False,
+            },
+            {
+                "algorithm": "kmeans",
+                "k": 2,
+                "assignment_key": "kmeans_k2",
+                "probability_key": "",
+                "posterior_key": "",
+                "seed": 20260905,
+                "n_events": 6,
+                "n_clusters": 2,
+                "bic": np.nan,
+                "inertia": 9.0,
+                "silhouette": 0.25,
+                "cluster_sizes": '{"0":3,"1":3}',
+                "fit_status": "ok",
+                "error_message": "",
+                "selection_basis": "hdbscan_selected_k",
+                "is_selected": True,
+                "can_replace_hdbscan": False,
+            },
+        ]
+    )
+    np.savez_compressed(
+        output_dir / "gmm_selected_posterior.npz",
+        event_id=np.asarray(event_ids),
+        posterior=posterior,
+        assignment_key=np.asarray(["gmm_k3"]),
+        probability_key=np.asarray(["gmm_k3__probability"]),
+        posterior_key=np.asarray(["gmm_k3__posterior"]),
+    )
+    summary: dict[str, object] = {
+        "selected_hdbscan": {"n_clusters": 2},
+        "baseline_metrics": [
+            {
+                key: None if pd.isna(value) else value
+                for key, value in row.items()
+            }
+            for row in baselines.to_dict(orient="records")
+        ],
+    }
+    return baselines, assignments, summary
+
+
+def test_verify_accepts_gmm_k_and_distinct_hdbscan_k_kmeans_rows(
+    tmp_path: Path,
+) -> None:
+    baselines, assignments, summary = _dual_k_baseline_fixture(tmp_path)
+
+    report_module._verify_baselines(
+        baselines,
+        assignments,
+        summary,
+        tmp_path,
+        expected_rows=6,
+    )
+
+
+@pytest.mark.parametrize(("mutation", "expected_message"), [
+    ("missing", "selected K set"),
+    ("extra", "selected K set"),
+])
+def test_verify_rejects_missing_or_extra_selected_kmeans_k(
+    tmp_path: Path,
+    mutation: str,
+    expected_message: str,
+) -> None:
+    baselines, assignments, summary = _dual_k_baseline_fixture(tmp_path)
+    if mutation == "missing":
+        baselines.loc[
+            baselines["assignment_key"].eq("kmeans_k2"), "is_selected"
+        ] = False
+    else:
+        extra = baselines.loc[baselines["assignment_key"].eq("kmeans_k2")].copy()
+        extra["k"] = 4
+        extra["assignment_key"] = "kmeans_k4"
+        extra["n_clusters"] = 4
+        extra["selection_basis"] = "unexpected_extra_k"
+        baselines = pd.concat([baselines, extra], ignore_index=True)
+        assignments["kmeans_k4_cluster"] = [0, 1, 2, 3, 0, 1]
+    summary["baseline_metrics"] = [
+        {
+            key: None if pd.isna(value) else value
+            for key, value in row.items()
+        }
+        for row in baselines.to_dict(orient="records")
+    ]
+
+    with pytest.raises(ValueError, match=expected_message):
+        report_module._verify_baselines(
+            baselines,
+            assignments,
+            summary,
+            tmp_path,
+            expected_rows=6,
+        )
+
+
+@pytest.mark.parametrize(
+    ("summary_path", "field", "bad_value", "message"),
+    [
+        (("baseline_metrics", 0), "bic", 123456789.0, "baseline metrics"),
+        (("rejected_hdbscan_configs", 0), "coverage", 0.999, "HDBSCAN"),
+    ],
+)
+def test_verify_rejects_summary_metric_drift(
+    verifier_bundle: Path,
+    summary_path: tuple[str, int],
+    field: str,
+    bad_value: float,
+    message: str,
+) -> None:
+    path = verifier_bundle / "summary.json"
+    summary = json.loads(path.read_text())
+    summary[summary_path[0]][summary_path[1]][field] = bad_value
+    path.write_text(json.dumps(summary) + "\n")
+
+    with pytest.raises(ValueError, match=message):
+        verify_report_output(
+            verifier_bundle,
+            expected_rows=4,
+            expected_mode="smoke",
+        )
 
 
 def test_verify_accepts_one_bootstrap_valid_selected_solution(tmp_path: Path) -> None:
@@ -528,6 +706,38 @@ def test_verify_accepts_one_bootstrap_valid_selected_solution(tmp_path: Path) ->
         n_events=n_events,
         selected=True,
     )
+    assignments["kmeans_k2_cluster"] = [0] * 50 + [1] * 50
+    assignments.to_csv(tmp_path / "assignments.csv", index=False)
+    baselines = pd.concat(
+        [
+            baselines,
+            pd.DataFrame(
+                [
+                    {
+                        "algorithm": "kmeans",
+                        "k": 2,
+                        "assignment_key": "kmeans_k2",
+                        "probability_key": "",
+                        "posterior_key": "",
+                        "seed": 20260905,
+                        "n_events": n_events,
+                        "n_clusters": 2,
+                        "bic": np.nan,
+                        "inertia": 8.0,
+                        "silhouette": 0.3,
+                        "cluster_sizes": '{"0":50,"1":50}',
+                        "fit_status": "ok",
+                        "error_message": "",
+                        "selection_basis": "hdbscan_selected_k",
+                        "is_selected": True,
+                        "can_replace_hdbscan": False,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    baselines.to_csv(tmp_path / "baselines.csv", index=False)
     write_cluster_report(
         tmp_path,
         events=events,

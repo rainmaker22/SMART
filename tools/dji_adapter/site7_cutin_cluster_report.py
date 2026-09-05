@@ -1227,6 +1227,40 @@ def _verify_profiles(
             raise ValueError(f"{label} profile finite counts are invalid")
 
 
+def _summary_value_matches_csv(summary_value: object, csv_value: object) -> bool:
+    if summary_value is None:
+        return bool(pd.isna(csv_value))
+    if isinstance(summary_value, (bool, np.bool_)):
+        if isinstance(csv_value, (bool, np.bool_)):
+            return bool(summary_value) == bool(csv_value)
+        return str(csv_value).strip().lower() == str(bool(summary_value)).lower()
+    if isinstance(summary_value, (int, float, np.integer, np.floating)):
+        try:
+            csv_number = float(csv_value)
+        except (TypeError, ValueError):
+            return False
+        return math.isfinite(csv_number) and math.isclose(
+            float(summary_value), csv_number, rel_tol=1e-9, abs_tol=1e-12
+        )
+    if summary_value == "" and pd.isna(csv_value):
+        return True
+    return not pd.isna(csv_value) and str(summary_value) == str(csv_value)
+
+
+def _verify_summary_metric_row(
+    summary_row: Mapping[str, object],
+    csv_row: pd.Series,
+    artifact: str,
+) -> None:
+    for column, summary_value in summary_row.items():
+        if column not in csv_row.index:
+            raise ValueError(f"summary {artifact} field has no CSV source: {column}")
+        if not _summary_value_matches_csv(summary_value, csv_row[column]):
+            raise ValueError(
+                f"summary {artifact} {column} does not match its CSV source"
+            )
+
+
 def _verify_baselines(
     baselines: pd.DataFrame,
     assignments: pd.DataFrame,
@@ -1256,8 +1290,49 @@ def _verify_baselines(
         raise ValueError("baselines must not replace the HDBSCAN primary status")
     if (selected & ~baselines["fit_status"].astype(str).eq("ok")).any():
         raise ValueError("selected baseline rows must have fit_status=ok")
-    if any(selected[algorithms.eq(name)].sum() > 1 for name in ("gmm", "kmeans")):
-        raise ValueError("baselines contain multiple selected rows for one algorithm")
+    selected_gmm = baselines.loc[algorithms.eq("gmm") & selected]
+    if len(selected_gmm) > 1:
+        raise ValueError("baselines contain multiple selected GMM rows")
+    if not selected_gmm.empty:
+        selected_gmm_row = selected_gmm.iloc[0]
+        successful_gmm = baselines.loc[
+            algorithms.eq("gmm")
+            & baselines["fit_status"].astype(str).eq("ok")
+            & pd.to_numeric(baselines["bic"], errors="coerce").notna()
+        ].copy()
+        winner = successful_gmm.assign(
+            _bic=pd.to_numeric(successful_gmm["bic"], errors="raise"),
+            _k=_integer_series(successful_gmm, "k", "baselines"),
+        ).sort_values(["_bic", "_k"]).iloc[0]
+        if (
+            selected_gmm_row.name != winner.name
+            or str(selected_gmm_row["selection_basis"]) != "lowest_bic"
+        ):
+            raise ValueError("selected GMM row is not the unique BIC winner")
+
+    expected_kmeans_bases: dict[int, list[str]] = {}
+    if not selected_gmm.empty:
+        expected_kmeans_bases.setdefault(int(selected_gmm.iloc[0]["k"]), []).append(
+            "gmm_bic_selected_k"
+        )
+    selected_hdbscan = summary.get("selected_hdbscan")
+    if isinstance(selected_hdbscan, Mapping):
+        hdbscan_k = int(selected_hdbscan.get("n_clusters", -1))
+        if hdbscan_k < 2 or hdbscan_k > 12:
+            raise ValueError("selected HDBSCAN K is invalid for K-Means validation")
+        expected_kmeans_bases.setdefault(hdbscan_k, []).append(
+            "hdbscan_selected_k"
+        )
+    selected_kmeans = baselines.loc[algorithms.eq("kmeans") & selected]
+    actual_kmeans_k = set(
+        _integer_series(selected_kmeans, "k", "baselines").tolist()
+    )
+    if actual_kmeans_k != set(expected_kmeans_bases):
+        raise ValueError("selected K-Means selected K set does not match validation targets")
+    for row in selected_kmeans.itertuples():
+        expected_basis = "+".join(expected_kmeans_bases[int(row.k)])
+        if str(row.selection_basis) != expected_basis:
+            raise ValueError("selected K-Means selection basis does not match its target K")
 
     summary_rows = summary.get("baseline_metrics")
     if not isinstance(summary_rows, list) or len(summary_rows) != len(baselines):
@@ -1275,16 +1350,8 @@ def _verify_baselines(
         artifact_row = baselines.loc[
             algorithms.eq(key[0]) & k.eq(key[1])
         ].iloc[0]
-        if (
-            str(row.get("assignment_key")) != str(artifact_row["assignment_key"])
-            or bool(row.get("is_selected"))
-            != bool(selected.loc[artifact_row.name])
-            or bool(row.get("can_replace_hdbscan"))
-            != bool(can_replace.loc[artifact_row.name])
-        ):
-            raise ValueError("summary baseline metrics do not match baselines.csv")
+        _verify_summary_metric_row(row, artifact_row, "baseline metrics")
 
-    selected_gmm = baselines.loc[algorithms.eq("gmm") & selected]
     if not selected_gmm.empty:
         row = selected_gmm.iloc[0]
         required_assignment_columns = {"gmm_cluster", "gmm_membership_probability"}
@@ -1333,16 +1400,18 @@ def _verify_baselines(
             or not np.allclose(gmm_probability, posterior.max(axis=1), atol=1e-12)
         ):
             raise ValueError("selected GMM label/probability artifacts are inconsistent")
+        if int(row["n_clusters"]) != int(gmm_labels.nunique()):
+            raise ValueError("selected GMM n_clusters does not match its labels")
 
-    selected_kmeans = baselines.loc[algorithms.eq("kmeans") & selected]
-    if not selected_kmeans.empty:
-        row = selected_kmeans.iloc[0]
+    for _, row in selected_kmeans.iterrows():
         assignment_column = f"{row['assignment_key']}_cluster"
         if assignment_column not in assignments.columns:
             raise ValueError("selected K-Means label artifact is missing")
         labels = _integer_series(assignments, assignment_column, "assignments")
         if labels.lt(0).any() or labels.ge(int(row["k"])).any():
             raise ValueError("selected K-Means labels are outside the selected K")
+        if int(row["n_clusters"]) != int(labels.nunique()):
+            raise ValueError("selected K-Means n_clusters does not match its labels")
 
 
 def _verify_selection_provenance(
@@ -1460,6 +1529,22 @@ def _verify_selection_provenance(
         expected_rejected.remove(str(selected_grid.iloc[0]["configuration_id"]))
     if rejected_ids != expected_rejected or len(rejected) != len(expected_rejected):
         raise ValueError("summary rejected HDBSCAN configurations do not match grid")
+    if isinstance(selected_summary, Mapping):
+        _verify_summary_metric_row(
+            selected_summary,
+            selected_grid.iloc[0],
+            "selected HDBSCAN metrics",
+        )
+    for rejected_row in rejected:
+        if not isinstance(rejected_row, Mapping):
+            raise ValueError("summary rejected HDBSCAN configuration is malformed")
+        configuration = str(rejected_row.get("configuration_id"))
+        csv_row = grid.loc[grid["configuration_id"].astype(str).eq(configuration)].iloc[0]
+        _verify_summary_metric_row(
+            rejected_row,
+            csv_row,
+            "rejected HDBSCAN metrics",
+        )
 
 
 def verify_report_output(
@@ -1604,16 +1689,22 @@ def verify_report_output(
 def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Verify site7 clustering artifacts")
     parser.add_argument("--verify", type=Path, required=True)
+    parser.add_argument(
+        "--verify-mode",
+        choices=("full", "smoke"),
+        default="full",
+        help="fixed acceptance contract: full=32704 rows, smoke=50 rows",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
-    summary = json.loads((args.verify / "summary.json").read_text(encoding="utf-8"))
+    expected_rows = {"full": 32_704, "smoke": 50}[args.verify_mode]
     result = verify_report_output(
         args.verify,
-        expected_rows=int(summary.get("event_count", -1)),
-        expected_mode=str(summary.get("run_mode", "")),
+        expected_rows=expected_rows,
+        expected_mode=args.verify_mode,
     )
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
